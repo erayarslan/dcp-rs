@@ -30,7 +30,7 @@ jobs:
           - label: "8.0.3 (128 vBuckets)"
             image: "couchbase/server:8.0.3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
