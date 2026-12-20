@@ -1,27 +1,54 @@
-use dcp_rs::{Config, Dcp, DcpConfig, GroupConfig};
+use dcp_rs::{Config, Dcp, DcpEvent};
 
-fn main() -> Result<(), std::io::Error> {
-    let config = Config {
-        hosts: vec!["localhost:11210".to_string()],
-        username: "user".to_string(),
-        password: "123456".to_string(),
-        bucket: "dcp-test".to_string(),
-        scope_name: "_default".to_string(),
-        collection_names: vec!["_default".to_string()],
-        dcp: DcpConfig {
-            group: GroupConfig {
-                name: "group_name".to_string(),
-            },
-        },
-    };
+fn main() -> dcp_rs::Result<()> {
+    env_logger::init();
+
+    let host = std::env::var("CB_HOST").unwrap_or_else(|_| "localhost:11210".to_owned());
+    let username = std::env::var("CB_USERNAME").unwrap_or_else(|_| "user".to_owned());
+    let password = std::env::var("CB_PASSWORD").unwrap_or_else(|_| "123456".to_owned());
+    let bucket = std::env::var("CB_BUCKET").unwrap_or_else(|_| "dcp-test".to_owned());
+
+    let config = Config::builder([host], username, password, bucket)
+        .scope("_default")
+        .collections(["_default"])
+        .group_name("dcp-rs-example")
+        .build()?;
 
     let dcp = Dcp::new(config)?;
-    dcp.add_listener(Box::new(|event| {
-        println!("event: {}", event);
-
+    dcp.run(|event| {
+        match event {
+            DcpEvent::Mutation(m) => {
+                println!(
+                    "mutation vb={} cid={} seqno={} key={:?} bytes={}",
+                    m.vbucket,
+                    m.collection_id,
+                    m.by_seqno,
+                    m.key_str(),
+                    m.value.len()
+                );
+            }
+            DcpEvent::Deletion(d) => {
+                println!(
+                    "deletion vb={} cid={} seqno={} key={:?}",
+                    d.vbucket,
+                    d.collection_id,
+                    d.by_seqno,
+                    d.key_str()
+                );
+            }
+            DcpEvent::Expiration(e) => {
+                println!(
+                    "expiration vb={} cid={} seqno={} key={:?}",
+                    e.vbucket,
+                    e.collection_id,
+                    e.by_seqno,
+                    e.key_str()
+                );
+            }
+            other => {
+                log::debug!("stream event: {other}");
+            }
+        }
         Ok(())
-    }));
-    dcp.start()?;
-
-    return Ok(());
+    })
 }

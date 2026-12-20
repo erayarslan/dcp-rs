@@ -1,25 +1,50 @@
 [package]
 name = "dcp-rs"
-version = "0.0.1"
-authors = ["Eray Arslan relfishere@gmail.com"]
-license = "Apache-2.0"
-keywords = ["dcp", "couchbase", "client"]
-categories = ["database"]
-description = "Couchbase DCP client library"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Low-level synchronous Rust client for the Couchbase Database Change Protocol (DCP)"
+keywords = ["dcp", "couchbase", "cdc", "streaming", "client"]
+categories = ["database", "network-programming"]
+readme = "../README.md"
 exclude = [
     "tests/data/*",
     "tests/scripts/*",
 ]
-readme = "../README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["snappy"]
+snappy = ["dep:snap"]
+tls = ["dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
-byteorder = "1.5.0"
-lazy_static = "1.4.0"
-rand = "0.8.5"
-log = "0.4.20"
+base64 = "0.23"
+getrandom = "0.4"
+hmac = "0.13"
+log = "0.4"
+pbkdf2 = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.11"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror = "2.0"
+
+snap = { version = "1.1", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
+webpki-roots = { version = "1.0", optional = true }
 
 [dev-dependencies]
-testcontainers = "0.15.0"
-env_logger = { version = "0.10.1", features = [] }
-chrono = { version = "0.4.31", features = [] }
+criterion = { version = "0.8", features = ["html_reports"] }
+env_logger = "0.11"
+
+[[bench]]
+name = "protocol"
+harness = false
