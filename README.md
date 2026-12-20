@@ -9,47 +9,17 @@ Low-level synchronous Rust client for the Couchbase Database Change Protocol (DC
 ## Features
 
 - **Pure synchronous stdlib runtime** — Buffered TCP I/O (`BufReader`), zero async runtime overhead, zero global mutable state (safe to run multiple independent clients in the same process).
-- **Typed DCP events & errors** — Strongly typed `DcpEvent` (`Mutation`, `Deletion`, `Expiration`, `SnapshotMarker` v1 & v2, `StreamEnd`, `SeqnoAdvanced`, `SystemEvent`) and `DcpError` (including structured `Rollback { vbucket, rollback_seqno }`).
+- **Complete DCP binary protocol coverage (`0x50`–`0x67`)** — Full typed `DcpEvent` coverage:
+  - Document & lifecycle events: `StreamOpened` (with failover log), `Mutation`, `Deletion` (V1 & V2 with delete times), `Expiration`, `SnapshotMarker` (V1, V2.0, and V2.2 with `purge_seqno`/`high_prepared_seqno` + `HISTORY`/`MAY_CONTAIN_DUPLICATES` flags + automatic `ACK`), `StreamEnd`, `SeqnoAdvanced`, `SystemEvent` (V0/V1 decoded metadata + raw V2 FlatBuffers + `ModifyCollection`), `OsoSnapshot`, `Flush`, `SetVBucketState`, `ClusterMapChanged`, `ManifestChanged`, and `Rollback`.
+  - Synchronous Replication (SyncWrites): `Prepare`, `Commit`, `Abort`, and `DCP_SEQNO_ACKNOWLEDGED` (`StreamContext::seqno_ack`) with Couchbase MB-46634 flow-control byte accounting.
+  - Cache Transfer: `CacheTransfer` multi-record decoding (`0x66`), `CacheTransferEnd` (`0x67`), and `cts` (`free_memory`/`all_keys`) stream-request options.
+  - Dynamic stream control: `run_with_control` (`StreamContext::open_stream`, `close_stream`, `seqno_ack`, `ack_snapshot`, `flush_buffer_ack`, `request_cluster_config`, `request_collections_manifest`, `stop`), `enable_stream_id` multi-stream framing (`DcpStreamId`), and Consumer-mode `DCP_ADD_STREAM` (`0x51`).
+- **Multi-node cluster topology, wildcard filters & live manifest handling** — Full `ClusterConfig` routing across multi-node KV clusters (`vBucketServerMap`, `nodesExt` KV/KV-SSL ports, `alternateAddresses.external`), duplex server-pushed `ClustermapChangeNotification` (`0x82`/`0x01`), automatic rebalance/failover stream migration from tracked per-vBucket `VBucketCheckpoint`s (zero-overhead single-node fast path that promotes seamlessly on cluster scale-out), optional `auto_rollback`, glob-style wildcard (`*` / `?`) scope and collection filters (excluding internal `_system` unless explicitly named), and live `ManifestTracker` refreshes on `DCP_SYSTEM_EVENT` / `collectionsManifestUid` / `StreamEndReason::FilterEmpty` / `UnknownCollection` with automatic stream reopen when watched or wildcard-matched scopes/collections change.
+- **Cluster & metadata queries** — `get_cluster_config` (`0xb5`, supports both 1,024-vBucket and Couchbase 8.0 128-vBucket buckets), `get_vbucket_seqnos` (`0x48`), `get_collections_manifest` (`0xba`), `get_collection_id` (`0xbb`), `get_scope_id` (`0xbc`), `get_failover_logs` (`0x54`), `get_stats` (`0x10`), `persist_seqno` (`0xb7`), and `get_random_key` (`0xb6`).
+- **Payload decoding & compression** — Transparent Snappy decompression (including Snappy-compressed XATTR+body blobs), zero-copy XATTR parser (`parse_xattrs` / `.xattrs()`), and ULEB128 collection-ID key decoding.
+- **Flow control & dead-connection detection** — `DCP_CONTROL` flow control (`connection_buffer_size` + automatic `DCP_BUFFER_ACK`), `DCP_NOOP` keep-alive responder, automatic `2 * noop_interval` idle dead-connection detection (`DcpError::DeadConnection`), and all `DCP_CONTROL` parameters (`set_priority`, `backfill_order`, `supports_cursor_dropping`, `supports_hifi_MFU`, `force_value_compression`, `enable_out_of_order_snapshots`, `v7_dcp_status_codes`, `flatbuffers_system_events`, `change_streams`, `max_marker_version`, `cache_transfer`, `enable_stream_id`, `enable_sync_writes`, `consumer_name`).
 - **Modern authentication & optional TLS** — Automatic SASL negotiation preferring `SCRAM-SHA512` > `SCRAM-SHA256` > `SCRAM-SHA1` > `PLAIN` with constant-time server verification; optional pure-Rust TLS 1.2+/1.3 & mTLS via `rustls` (`tls` feature).
-- **Full DCP protocol support** — Automatic vBucket count discovery via `GET_CLUSTER_CONFIG` (supports both 1,024-vBucket and Couchbase 8.0 128-vBucket buckets), real `COLLECTIONS_GET_ID` resolution & ULEB128 collection-ID decoding, `DCP_CONTROL` flow control (`connection_buffer_size` + automatic `DCP_BUFFER_ACK`), `DCP_NOOP` keep-alive responder, configurable backfill priority (`low` / `medium` / `high`), `DCP_GET_FAILOVER_LOG`, per-vBucket `StreamOffset` resume/finite streams, and transparent Snappy decompression (including mixed XATTR + Snappy payloads).
-- **Instant graceful shutdown** — Thread-safe `DcpHandle::stop()` / `stop_and_wait()` wakes blocked socket reads immediately via TCP shutdown.
-- **Credential safety** — `Config`'s `Debug` implementation redacts passwords (`***`).
-
-## Benchmarks
-
-**31,591** `travel-sample` JSON documents (`1,145 B` avg, `34.5 MiB` total), Ryzen 9 7945HX 16 vCPU, `Rust 1.100.1` (`--release`), 5-run medians.
-
-### Couchbase `8.0.3` (`128` vBuckets)
-
-| Configuration (`priority` / `snappy` / `flow control`) | Wall Time | Active Stream | Throughput | Peak RSS |
-|:---|:---:|:---:|:---:|:---:|
-| Unmodified `master` (`42b18a7`) | — | — | fails (hardcoded 1,024 vBuckets) | — |
-| `v0.1.0` (`low` / `snappy=false` / `20 MiB`) | 696.7 ms | 669.3 ms | 45,342 /s | 2.7 MiB |
-| `v0.1.0` (`high` / `snappy=false` / `20 MiB`) | 247.4 ms | 229.0 ms | 127,713 /s | 2.7 MiB |
-| **`v0.1.0` Default (`high` / `snappy=true` / `20 MiB`)** | **165.5 ms** | **149.1 ms** | **190,834 /s** | **2.8 MiB** |
-| `v0.1.0` Metadata-only (`high` / `no_value=true` / `20 MiB`) | 157.5 ms | 140.1 ms | 200,562 /s | 2.5 MiB |
-
-### Couchbase `7.6.2` CE (`1,024` vBuckets — head-to-head vs. `42b18a7`)
-
-| Configuration | Wall Time | Active Stream | Throughput | Peak RSS |
-|:---|:---:|:---:|:---:|:---:|
-| Unmodified `master` (`42b18a7`, `PLAIN`, no flow control, raw `Packet`) | 216.9 ms | 213.5 ms | 145,671 /s | 2.8 MiB |
-| `v0.1.0` (`low` / `snappy=false` / `20 MiB`, `SCRAM-SHA512`) | 236.0 ms | 212.0 ms | 133,867 /s | 2.7 MiB |
-| **`v0.1.0` Default (`high` / `snappy=true` / `20 MiB`, `SCRAM-SHA512`)** | **240.5 ms** | **217.4 ms** | **131,353 /s** | **2.7 MiB** |
-| `v0.1.0` Metadata-only (`high` / `no_value=true` / `20 MiB`, `SCRAM-SHA512`) | 230.3 ms | 206.1 ms | 137,151 /s | 2.6 MiB |
-
-> On Couchbase `8.0.3`, automatic vBucket discovery fixes `master`'s crash on 128-vBucket Magma buckets, while `high` backfill priority + Snappy decompression + buffered I/O reach **190,834 docs/s** (**208 MiB/s**, **4.21×** faster than `low` priority) at **2.8 MiB** Peak RSS. On Couchbase `7.6.2` CE (server-bound at ~215 ms for 1,024 vBuckets), `v0.1.0` matches `master`'s active streaming speed while adding `SCRAM-SHA512` (4,096 PBKDF2 iterations, ~15 ms handshake), Snappy decompression, flow control, NOOP keep-alive, typed event decoding, and instant graceful shutdown.
-
-<details>
-<summary>In-process wire protocol Criterion microbenchmarks (<code>make bench</code>)</summary>
-
-| Benchmark | Median Time | Throughput |
-|:---|---:|---:|
-| `packet/decode_mutation_1k_with_event` | 179.2 ns | 5.67 GiB/s |
-| `packet/encode_mutation_1k_reuse_buf` | 91.2 ns | 11.14 GiB/s |
-| `uleb128_roundtrip` | 43.4 ns | — |
-
-</details>
+- **Instant graceful shutdown & credential safety** — Thread-safe `DcpHandle::stop()` / `stop_and_wait()` wakes blocked socket reads immediately via TCP shutdown, and `Config`'s `Debug` implementation redacts passwords (`***`).
 
 ## Installation
 
@@ -116,6 +86,8 @@ fn main() -> dcp_rs::Result<()> {
 }
 ```
 
+For mid-stream control (dynamic `open_stream`, `close_stream`, `seqno_ack`, `ack_snapshot`, `flush_buffer_ack`, or graceful `stop`), use `dcp.run_with_control(|event, ctx| { ... })`.
+
 See [dcp/examples/dcp.rs](dcp/examples/dcp.rs) for a complete runnable example.
 
 ## Configuration
@@ -124,21 +96,30 @@ Use `Config::builder(hosts, username, password, bucket)` to configure options:
 
 | Option | Default | Description |
 |:---|:---|:---|
-| `.scope(...)` | `"_default"` | Scope name for collection filtering. |
-| `.collections([...])` | `["_default"]` | Collection names resolved via `COLLECTIONS_GET_ID` (pass empty list to stream all collections). |
-| `.group_name(...)` | `"dcp-rs"` | DCP producer connection name. |
-| `.priority(...)` | `DcpPriority::High` | Server backfill priority (`Low`, `Medium`, `High`). |
+| `.scope(...)` / `.collections([...])` | `"_default"` / `["_default"]` | Filter by scope/collection names or `*` / `?` wildcard patterns (exact names resolve via `COLLECTIONS_GET_ID`; exact scope + `["*"]` optimizes to a native scope filter; `"*"` + `["*"]` streams all; partial wildcards resolve live via `COLLECTIONS_GET_MANIFEST` and auto-reopen on manifest changes). |
+| `.filter_by_scope(...)` / `.all_collections()` | — | Stream all collections in scopes matching a name or `*` / `?` wildcard pattern, or stream every scope and collection in the bucket. |
+| `.group_name(...)` / `.role(...)` | `"dcp-rs"` / `Producer` | DCP connection name (max 200 bytes) and role (`Producer` or `Consumer`). |
+| `.priority(...)` / `.backfill_order(...)` | `High` / server default | Backfill priority (`Low`, `Medium`, `High`) and scheduling (`RoundRobin`, `Sequential`). |
 | `.auth_mechanism(...)` | `AuthMechanism::Auto` | SASL preference (`Auto`, `ScramSha512`, `ScramSha256`, `ScramSha1`, `Plain`). |
-| `.connection_buffer_size(...)` | `20 MiB` | DCP flow-control buffer size in bytes (`0` disables flow control). |
-| `.buffer_ack_threshold(...)` | `0.2` | Fraction of buffer consumed before emitting `DCP_BUFFER_ACK`. |
-| `.noop_interval(...)` | `20s` | Server NOOP keep-alive interval (`Duration::ZERO` disables). |
-| `.enable_expiry_opcode(...)` | `true` | Emit dedicated `DcpEvent::Expiration` events instead of `Deletion`. |
-| `.include_xattrs(...)` | `false` | Request extended attributes in mutation/deletion payloads. |
-| `.include_delete_times(...)` | `false` | Request delete timestamps on deletion/expiration events. |
-| `.no_value(...)` | `false` | Stream document keys and metadata without document bodies. |
-| `.snappy(...)` | `true` (with `snappy` feature) | Negotiate and transparently decompress Snappy payloads. |
-| `.vbuckets([...])` | Auto-discovered | Explicit vBucket list; when unset, discovered via `GET_CLUSTER_CONFIG`. |
-| `.stream_offset(vb, offset)` | From seqno `0` to `u64::MAX` | Resume from a saved `(start_seqno, vb_uuid, snap_start, snap_end)` or cap `end_seqno`. |
+| `.connection_buffer_size(...)` / `.buffer_ack_threshold(...)` | `20 MiB` / `0.2` | DCP flow-control buffer size (`0` disables) and `DCP_BUFFER_ACK` ratio. |
+| `.noop_interval(...)` / `.dead_connection_timeout(...)` | `20s` / `2 * noop_interval` | Server NOOP heartbeat interval and client idle dead-connection timeout. |
+| `.enable_expiry_opcode(...)` / `.include_delete_times(...)` | `true` / `false` | Dedicated `DCP_EXPIRATION` events and deletion timestamps. |
+| `.include_xattrs(...)` / `.include_deleted_user_xattrs(...)` | `false` / `false` | Request XATTRs on mutations and user XATTRs on deletions. |
+| `.no_value(...)` / `.no_value_with_underlying_datatype(...)` | `false` / `false` | Stream metadata without document bodies (optionally preserving original datatype). |
+| `.skip_deletes_in_initial_backfill(...)` | `false` | Skip deletions during the initial backfill phase. |
+| `.snappy(...)` / `.force_value_compression(...)` | `true` (feature) / `false` | Negotiate Snappy compression and optionally force compression of uncompressed values. |
+| `.supports_cursor_dropping(...)` / `.supports_hifi_mfu(...)` | `true` / `false` | Allow server cursor dropping under memory pressure / advertise HiFi MFU support. |
+| `.enable_stream_id(...)` | `false` | Enable multiple concurrent streams per vBucket via `DcpStreamId` framing extras. |
+| `.enable_sync_writes(...)` / `.consumer_name(...)` | `false` / `None` | Opt into Synchronous Replication (`Prepare`/`Commit`/`Abort`/`SeqnoAcknowledged`). |
+| `.out_of_order_snapshots(...)` | `Disabled` | Enable OSO backfill snapshots (`Enabled` or `EnabledWithSeqnoAdvanced`). |
+| `.max_marker_version(...)` / `.auto_ack_snapshots(...)` | `Default` / `true` | Opt into Snapshot Marker V2.2 (`purge_seqno`, `high_prepared_seqno`) and auto-ACK `SnapshotFlags::ACK`. |
+| `.v7_dcp_status_codes(...)` / `.flatbuffers_system_events(...)` | `true` / `false` | Enable V7 DCP status codes and V2 FlatBuffers system events. |
+| `.change_streams(...)` / `.enable_cache_transfer(...)` | `false` / `false` | Opt into Magma history change streams or CacheTransfer support. |
+| `.enable_clustermap_change_notification(...)` | `true` | Negotiate server-pushed `ClustermapChangeNotification` and deduped `NotMyVBucket` maps. |
+| `.auto_handle_topology_changes(...)` / `.topology_retry_interval(...)` | `true` / `500ms` | Multi-node KV routing and automatic rebalance/failover stream migration from checkpoints. |
+| `.auto_handle_manifest_changes(...)` / `.manifest_refresh_interval(...)` | `true` / `5s` | Auto-refresh manifest on `SystemEvent` / `FilterEmpty` / `collectionsManifestUid` (plus periodic refresh for dynamic wildcard filters) and reopen streams on ID changes. |
+| `.auto_rollback(...)` | `false` | Automatically fetch failover log, emit `DcpEvent::Rollback`, and resume on `Status::Rollback`. |
+| `.vbuckets([...])` / `.default_stream_flags(...)` / `.stream_offset(vb, offset)` | Auto-discovered / `NONE` | Select vBuckets, `StreamFlags` (`TO_LATEST`, `FROM_LATEST`, `DISK_ONLY`, `ACTIVE_VB_ONLY`, `STRICT_VB_UUID`, `IGNORE_PURGED_TOMBSTONES`, `TAKEOVER`, `CACHE_TRANSFER`), resume offsets, `sid`, `uid`, `purge_seqno`, and `cts`. |
 | `.tls(TlsConfig { ... })` | `None` | Optional TLS/mTLS settings (requires `tls` feature). |
 
 ## Development & Testing
@@ -146,7 +127,7 @@ Use `Config::builder(hosts, username, password, bucket)` to configure options:
 ```bash
 make all               # Check formatting, run clippy across all feature sets, run unit/mock/doc tests
 make bench             # Run Criterion wire protocol microbenchmarks
-make test-integration  # Start Couchbase 8.0.3 in Docker, run live integration tests, and clean up
+make test-integration  # Start Couchbase 8.0.4 in Docker, run live integration tests, and clean up
 CB_IMAGE=couchbase:community-7.6.2 make test-integration
 ```
 

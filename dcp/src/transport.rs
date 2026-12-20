@@ -49,6 +49,16 @@ impl std::fmt::Debug for StreamKind {
     }
 }
 
+impl StreamKind {
+    fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.get_ref(),
+        }
+    }
+}
+
 impl Read for StreamKind {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -148,6 +158,15 @@ impl Transport {
 
     pub fn connected_host(&self) -> &str {
         &self.connected_host
+    }
+
+    /// Configures the underlying TCP socket read timeout (used for dead-connection detection).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        self.reader
+            .get_ref()
+            .tcp_stream()
+            .set_read_timeout(timeout)?;
+        Ok(())
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<()> {

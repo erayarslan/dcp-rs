@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CB_IMAGE="${CB_IMAGE:-couchbase/server:8.0.3}"
+CB_IMAGE="${CB_IMAGE:-couchbase/server:8.0.4}"
 CB_CONTAINER="${CB_CONTAINER:-dcp-rs-couchbase}"
 CB_USERNAME="${CB_USERNAME:-user}"
 CB_PASSWORD="${CB_PASSWORD:-123456}"
@@ -51,8 +51,8 @@ docker exec "${CB_CONTAINER}" /opt/couchbase/bin/couchbase-cli bucket-create \
   --bucket "${CB_BUCKET}" \
   --bucket-type couchbase \
   --bucket-ramsize 512 \
-  --bucket-replica 0 \
-  --enable-flush 1 \
+  --bucket-replica 1 \
+  --bucket-eviction-policy fullEviction \
   --wait >/dev/null
 
 echo "Importing travel-sample dataset (31,591 documents)..."
@@ -64,14 +64,21 @@ docker exec "${CB_CONTAINER}" /opt/couchbase/bin/cbimport json \
   --dataset file:///tmp/travel-sample.zip \
   --format sample >/dev/null
 
-echo "Waiting for item count to settle..."
+echo "Waiting for item count and bucket health to settle..."
+READY_STREAK=0
 for _ in $(seq 1 60); do
-  COUNT=$(curl -sf -u "${CB_USERNAME}:${CB_PASSWORD}" \
-    "http://127.0.0.1:${CB_REST_PORT}/pools/default/buckets/${CB_BUCKET}" \
-    | sed -n 's/.*"itemCount":\([0-9]*\).*/\1/p')
-  if [ "${COUNT:-0}" -ge 31591 ]; then
-    echo "Couchbase ${CB_IMAGE} ready: ${COUNT} docs in bucket ${CB_BUCKET} (127.0.0.1:${CB_KV_PORT})"
-    exit 0
+  BODY=$(curl -sf -u "${CB_USERNAME}:${CB_PASSWORD}" \
+    "http://127.0.0.1:${CB_REST_PORT}/pools/default/buckets/${CB_BUCKET}" || true)
+  COUNT=$(printf '%s' "${BODY}" | sed -n 's/.*"itemCount":\([0-9]*\).*/\1/p')
+  HEALTHY=$(printf '%s' "${BODY}" | grep -c '"status":"healthy"' || true)
+  if [ "${COUNT:-0}" -ge 31591 ] && [ "${HEALTHY:-0}" -ge 1 ]; then
+    READY_STREAK=$((READY_STREAK + 1))
+    if [ "${READY_STREAK}" -ge 2 ]; then
+      echo "Couchbase ${CB_IMAGE} ready: ${COUNT} docs in bucket ${CB_BUCKET} (127.0.0.1:${CB_KV_PORT})"
+      exit 0
+    fi
+  else
+    READY_STREAK=0
   fi
   sleep 1
 done

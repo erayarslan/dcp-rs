@@ -1,4 +1,4 @@
-CB_IMAGE ?= couchbase/server:8.0.3
+CB_IMAGE ?= couchbase/server:8.0.4
 CB_CONTAINER ?= dcp-rs-couchbase
 
 .PHONY: all fmt fmt-check clippy test bench doc start-couchbase stop-couchbase test-integration clean

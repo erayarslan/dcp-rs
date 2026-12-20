@@ -74,7 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
 
       - uses: Swatinem/rust-cache@v2
 

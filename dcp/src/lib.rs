@@ -27,6 +27,7 @@
 //! ```
 
 pub mod client;
+pub mod cluster;
 pub mod config;
 pub mod connection;
 pub mod error;
@@ -35,17 +36,30 @@ pub mod protocol;
 pub mod transport;
 
 pub use crate::client::{Dcp, DcpHandle, EventCallback};
+pub use crate::cluster::{
+    AlternateAddress, ClusterConfig, CollectionInfo, ManifestTracker, NodeExt, NodeServices,
+    VBucketCheckpoint, VBucketServerMap, is_wildcard_pattern, wildcard_matches,
+};
 #[cfg(feature = "tls")]
 pub use crate::config::TlsConfig;
 pub use crate::config::{
-    AuthMechanism, Config, ConfigBuilder, DcpConfig, DcpPriority, GroupConfig, StreamOffset,
+    AuthMechanism, BackfillOrder, CacheTransferOptions, Config, ConfigBuilder, DcpConfig,
+    DcpConnectionRole, DcpPriority, GroupConfig, OutOfOrderSnapshots, SnapshotMarkerVersion,
+    StreamOffset,
 };
+pub use crate::connection::{Connection, ResolvedStreamFilter, StreamContext};
 pub use crate::error::{DcpError, Result, Status};
 pub use crate::event::{
-    DcpEvent, DeletionEvent, ExpirationEvent, FailoverEntry, MutationEvent, SeqnoAdvancedEvent,
-    SnapshotFlags, SnapshotMarkerEvent, StreamEndEvent, SystemEvent,
+    AbortEvent, CacheTransferEndEvent, CacheTransferEvent, CacheTransferItem,
+    ClusterMapChangedEvent, CollectionManifest, CollectionSpec, CommitEvent, DcpEvent,
+    DeletionEvent, ExpirationEvent, FailoverEntry, FlushEvent, ManifestChangedEvent, MutationEvent,
+    OsoSnapshotEvent, PrepareEvent, RollbackEvent, ScopeManifest, SeqnoAdvancedEvent,
+    SetVBucketStateEvent, SnapshotFlags, SnapshotMarkerEvent, StreamEndEvent, StreamOpenedEvent,
+    SystemEvent, SystemEventMetadata, VBucketSeqno,
 };
 pub use crate::protocol::opcodes::{
-    DataType, HelloFeature, Magic, NegotiatedFeatures, StreamEndReason, SystemEventType,
+    DataType, DurabilityLevel, HelloFeature, Magic, NegotiatedFeatures, OsoSnapshotFlags,
+    StreamEndReason, StreamFlags, SystemEventType, VBucketState,
 };
 pub use crate::protocol::packet::{DurabilityFrame, FramingExtras, Packet, UnsupportedFrame};
+pub use crate::protocol::xattr::{Xattr, parse_xattrs};

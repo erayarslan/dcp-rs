@@ -13,3 +13,6 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    ignore:
+      # dtolnay/rust-toolchain pre-creates future version tags (e.g. 1.120.0) that do not exist in rustup.
+      - dependency-name: "dtolnay/rust-toolchain"

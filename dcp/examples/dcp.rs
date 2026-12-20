@@ -1,4 +1,4 @@
-use dcp_rs::{Config, Dcp, DcpEvent};
+use dcp_rs::{Config, Dcp, DcpEvent, SnapshotMarkerVersion};
 
 fn main() -> dcp_rs::Result<()> {
     env_logger::init();
@@ -12,11 +12,20 @@ fn main() -> dcp_rs::Result<()> {
         .scope("_default")
         .collections(["_default"])
         .group_name("dcp-rs-example")
+        .max_marker_version(SnapshotMarkerVersion::V2_2)
         .build()?;
 
     let dcp = Dcp::new(config)?;
     dcp.run(|event| {
         match event {
+            DcpEvent::StreamOpened(so) => {
+                log::debug!(
+                    "stream opened vb={} sid={:?} failover_entries={}",
+                    so.vbucket,
+                    so.stream_id,
+                    so.failover_log.len()
+                );
+            }
             DcpEvent::Mutation(m) => {
                 println!(
                     "mutation vb={} cid={} seqno={} key={:?} bytes={}",
@@ -29,20 +38,22 @@ fn main() -> dcp_rs::Result<()> {
             }
             DcpEvent::Deletion(d) => {
                 println!(
-                    "deletion vb={} cid={} seqno={} key={:?}",
+                    "deletion vb={} cid={} seqno={} key={:?} delete_time={}",
                     d.vbucket,
                     d.collection_id,
                     d.by_seqno,
-                    d.key_str()
+                    d.key_str(),
+                    d.delete_time
                 );
             }
             DcpEvent::Expiration(e) => {
                 println!(
-                    "expiration vb={} cid={} seqno={} key={:?}",
+                    "expiration vb={} cid={} seqno={} key={:?} delete_time={}",
                     e.vbucket,
                     e.collection_id,
                     e.by_seqno,
-                    e.key_str()
+                    e.key_str(),
+                    e.delete_time
                 );
             }
             other => {

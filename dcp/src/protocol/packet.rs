@@ -1,11 +1,15 @@
+use crate::cluster::ClusterConfig;
 use crate::error::{DcpError, Result, Status};
 use crate::event::{
-    DcpEvent, DeletionEvent, ExpirationEvent, FailoverEntry, MutationEvent, SeqnoAdvancedEvent,
-    SnapshotFlags, SnapshotMarkerEvent, StreamEndEvent, SystemEvent,
+    AbortEvent, CacheTransferEndEvent, CacheTransferEvent, CacheTransferItem,
+    ClusterMapChangedEvent, CommitEvent, DcpEvent, DeletionEvent, ExpirationEvent, FailoverEntry,
+    FlushEvent, MutationEvent, OsoSnapshotEvent, PrepareEvent, SeqnoAdvancedEvent,
+    SetVBucketStateEvent, SnapshotFlags, SnapshotMarkerEvent, StreamEndEvent, SystemEvent,
+    SystemEventMetadata, VBucketSeqno,
 };
 use crate::protocol::opcodes::{
-    DataType, HelloFeature, Magic, NegotiatedFeatures, StreamEndReason, SystemEventType, cmd,
-    is_command_collection_enabled,
+    DataType, DurabilityLevel, HelloFeature, Magic, NegotiatedFeatures, OsoSnapshotFlags,
+    StreamEndReason, SystemEventType, VBucketState, cmd, is_command_collection_enabled, server_cmd,
 };
 use crate::protocol::uleb128::{decode_uleb128_u32, encode_uleb128_u32};
 use std::fmt;
@@ -16,6 +20,9 @@ pub const HEADER_LEN: usize = 24;
 
 /// Maximum accepted single packet body size (64 MiB safety cap; Couchbase max doc is 20 MiB).
 const MAX_BODY_LEN: usize = 64 * 1024 * 1024;
+
+/// Fixed per-item metadata header length in `DCP_CACHE_TRANSFER` (`0x66`).
+const CACHE_TRANSFER_PAYLOAD_LEN: usize = 40;
 
 #[cfg(feature = "snappy")]
 const MAX_DECOMPRESSED_LEN: usize = 64 * 1024 * 1024;
@@ -452,6 +459,83 @@ impl Packet {
         Ok(entries)
     }
 
+    /// Parses a `GET_ALL_VB_SEQNOS` (`0x48`) response body (`[u16 vbucket][u64 seqno]` pairs).
+    pub fn parse_vbucket_seqnos(&self) -> Result<Vec<VBucketSeqno>> {
+        if !self.value.len().is_multiple_of(10) {
+            return Err(DcpError::Protocol(format!(
+                "invalid GET_ALL_VB_SEQNOS length {} (must be a multiple of 10)",
+                self.value.len()
+            )));
+        }
+        let (chunks, _) = self.value.as_chunks::<10>();
+        let mut out = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let vbucket = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let seqno = u64::from_be_bytes([
+                chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9],
+            ]);
+            out.push(VBucketSeqno { vbucket, seqno });
+        }
+        Ok(out)
+    }
+
+    /// Decompresses `self.value` in place when [`DataType::SNAPPY`] is set (e.g. when
+    /// [`HelloFeature::SnappyEverywhere`] is negotiated on control/config responses).
+    pub fn decompress_value(&mut self) -> Result<()> {
+        if !self.datatype.is_snappy() || self.value.is_empty() {
+            return Ok(());
+        }
+        let raw = std::mem::take(&mut self.value);
+        let (decompressed, dt) = maybe_decompress(raw, self.datatype, true)?;
+        self.value = decompressed;
+        self.datatype = dt;
+        Ok(())
+    }
+
+    /// Decodes a server-initiated duplex `ClustermapChangeNotification` (`Magic::ServerRequest`,
+    /// opcode `0x01`) packet into a [`ClusterMapChangedEvent`].
+    ///
+    /// Supports both legacy 4-byte (`u32` rev) and modern 16-byte (`i64` epoch + `i64` rev) extras,
+    /// and transparently decompresses Snappy-compressed cluster map payloads.
+    pub fn into_clustermap_change_notification(mut self) -> Result<ClusterMapChangedEvent> {
+        if self.magic != Magic::ServerRequest
+            || self.command != server_cmd::CLUSTERMAP_CHANGE_NOTIFICATION
+        {
+            return Err(DcpError::Protocol(format!(
+                "expected ServerRequest ClustermapChangeNotification, got {:?} 0x{:02x}",
+                self.magic, self.command
+            )));
+        }
+
+        let (rev_epoch, rev) = match self.extras.len() {
+            4 => (0i64, i64::from(read_be_u32(&self.extras, 0)?)),
+            16 => (
+                i64::from_be_bytes(self.extras[0..8].try_into().unwrap_or([0; 8])),
+                i64::from_be_bytes(self.extras[8..16].try_into().unwrap_or([0; 8])),
+            ),
+            len => {
+                return Err(DcpError::Protocol(format!(
+                    "ClustermapChangeNotification unexpected extras length {len} (expected 4 or 16)"
+                )));
+            }
+        };
+
+        let bucket = String::from_utf8_lossy(&self.key).into_owned();
+        let config = if self.value.is_empty() {
+            None
+        } else {
+            self.decompress_value()?;
+            Some(ClusterConfig::from_json_slice(&self.value)?)
+        };
+
+        Ok(ClusterMapChangedEvent {
+            bucket,
+            rev_epoch,
+            rev,
+            config,
+        })
+    }
+
     /// Converts a server-sent DCP stream packet into a typed [`DcpEvent`].
     ///
     /// Returns `Ok(None)` if this packet is not a stream event opcode.
@@ -464,6 +548,22 @@ impl Packet {
             cmd::DCP_STREAM_END => self.decode_stream_end().map(Some),
             cmd::DCP_SEQNO_ADVANCED => self.decode_seqno_advanced().map(Some),
             cmd::DCP_SYSTEM_EVENT => self.decode_system_event().map(Some),
+            cmd::DCP_PREPARE => self.decode_prepare(decompress_snappy).map(Some),
+            cmd::DCP_COMMIT => self.decode_commit().map(Some),
+            cmd::DCP_ABORT => self.decode_abort().map(Some),
+            cmd::DCP_OSO_SNAPSHOT => self.decode_oso_snapshot().map(Some),
+            cmd::DCP_FLUSH => Ok(Some(DcpEvent::Flush(FlushEvent {
+                vbucket: self.vbucket,
+                stream_id: self.frames.stream_id,
+            }))),
+            cmd::DCP_SET_VBUCKET_STATE => self.decode_set_vbucket_state().map(Some),
+            cmd::DCP_CACHE_TRANSFER => self.decode_cache_transfer(decompress_snappy).map(Some),
+            cmd::DCP_CACHE_TRANSFER_END => {
+                Ok(Some(DcpEvent::CacheTransferEnd(CacheTransferEndEvent {
+                    vbucket: self.vbucket,
+                    stream_id: self.frames.stream_id,
+                })))
+            }
             _ => Ok(None),
         }
     }
@@ -480,12 +580,15 @@ impl Packet {
         let flags = read_be_u32(&self.extras, 16)?;
         let expiration = read_be_u32(&self.extras, 20)?;
         let lock_time = read_be_u32(&self.extras, 24)?;
+        let nmeta = usize::from(read_be_u16(&self.extras, 28)?);
         let nru = self.extras[30];
 
-        let (value, datatype) = maybe_decompress(self.value, self.datatype, decompress_snappy)?;
+        let (raw_value, ext_meta) = split_ext_meta(self.value, nmeta)?;
+        let (value, datatype) = maybe_decompress(raw_value, self.datatype, decompress_snappy)?;
 
         Ok(DcpEvent::Mutation(MutationEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             collection_id: self.collection_id,
             key: self.key,
             value,
@@ -497,6 +600,7 @@ impl Packet {
             lock_time,
             datatype,
             nru,
+            ext_meta,
         }))
     }
 
@@ -509,16 +613,18 @@ impl Packet {
         }
         let by_seqno = read_be_u64(&self.extras, 0)?;
         let rev_seqno = read_be_u64(&self.extras, 8)?;
-        let delete_time = if self.extras.len() >= 21 {
-            read_be_u32(&self.extras, 16)?
+        let (delete_time, nmeta) = if self.extras.len() >= 21 {
+            (read_be_u32(&self.extras, 16)?, 0usize)
         } else {
-            0
+            (0u32, usize::from(read_be_u16(&self.extras, 16)?))
         };
 
-        let (value, datatype) = maybe_decompress(self.value, self.datatype, decompress_snappy)?;
+        let (raw_value, ext_meta) = split_ext_meta(self.value, nmeta)?;
+        let (value, datatype) = maybe_decompress(raw_value, self.datatype, decompress_snappy)?;
 
         Ok(DcpEvent::Deletion(DeletionEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             collection_id: self.collection_id,
             key: self.key,
             value,
@@ -527,6 +633,7 @@ impl Packet {
             rev_seqno,
             delete_time,
             datatype,
+            ext_meta,
         }))
     }
 
@@ -549,6 +656,7 @@ impl Packet {
 
         Ok(DcpEvent::Expiration(ExpirationEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             collection_id: self.collection_id,
             key: self.key,
             value,
@@ -562,25 +670,42 @@ impl Packet {
 
     fn decode_snapshot_marker(self) -> Result<DcpEvent> {
         if self.extras.len() >= 20 {
-            // Snapshot Marker v1
+            // Snapshot Marker V1
             let start_seqno = read_be_u64(&self.extras, 0)?;
             let end_seqno = read_be_u64(&self.extras, 8)?;
             let flags = SnapshotFlags(read_be_u32(&self.extras, 16)?);
             return Ok(DcpEvent::SnapshotMarker(SnapshotMarkerEvent {
                 vbucket: self.vbucket,
+                stream_id: self.frames.stream_id,
                 start_seqno,
                 end_seqno,
                 flags,
                 max_visible_seqno: None,
                 high_completed_seqno: None,
+                purge_seqno: None,
+                high_prepared_seqno: None,
             }));
         }
 
-        if self.extras.len() == 1 && (self.extras[0] == 1 || self.extras[0] == 2) {
-            // Snapshot Marker v2.0 / v2.2 (payload carried in value)
-            if self.value.len() < 20 {
+        if self.extras.len() == 1 {
+            // Snapshot Marker V2.x:
+            //   version 0x00 => V2.0 (36 bytes: start, end, flags, max_visible_seqno, high_completed_seqno)
+            //   version 0x02 => V2.2 (52 bytes: V2.0 + purge_seqno, high_prepared_seqno)
+            //   version 0x01 => removed from spec (tolerated gracefully if value >= 20 bytes)
+            let version = self.extras[0];
+            if !matches!(version, 0..=2) {
                 return Err(DcpError::Protocol(format!(
-                    "DCP_SNAPSHOT_MARKER v2 value too short: {} bytes",
+                    "unsupported DCP_SNAPSHOT_MARKER v2 version byte 0x{version:02x}"
+                )));
+            }
+            let min_len = match version {
+                2 => 52,
+                0 => 36,
+                _ => 20,
+            };
+            if self.value.len() < min_len {
+                return Err(DcpError::Protocol(format!(
+                    "DCP_SNAPSHOT_MARKER v2.{version} value too short: {} bytes (expected >= {min_len})",
                     self.value.len()
                 )));
             }
@@ -597,13 +722,26 @@ impl Packet {
             } else {
                 None
             };
+            let purge_seqno = if self.value.len() >= 44 {
+                Some(read_be_u64(&self.value, 36)?)
+            } else {
+                None
+            };
+            let high_prepared_seqno = if self.value.len() >= 52 {
+                Some(read_be_u64(&self.value, 44)?)
+            } else {
+                None
+            };
             return Ok(DcpEvent::SnapshotMarker(SnapshotMarkerEvent {
                 vbucket: self.vbucket,
+                stream_id: self.frames.stream_id,
                 start_seqno,
                 end_seqno,
                 flags,
                 max_visible_seqno,
                 high_completed_seqno,
+                purge_seqno,
+                high_prepared_seqno,
             }));
         }
 
@@ -624,6 +762,7 @@ impl Packet {
         let reason = StreamEndReason::from(read_be_u32(&self.extras, 0)?);
         Ok(DcpEvent::StreamEnd(StreamEndEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             reason,
         }))
     }
@@ -638,6 +777,7 @@ impl Packet {
         let by_seqno = read_be_u64(&self.extras, 0)?;
         Ok(DcpEvent::SeqnoAdvanced(SeqnoAdvancedEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             by_seqno,
         }))
     }
@@ -652,14 +792,258 @@ impl Packet {
         let by_seqno = read_be_u64(&self.extras, 0)?;
         let event_type = SystemEventType::from(read_be_u32(&self.extras, 8)?);
         let version = self.extras[12];
+        let metadata = parse_system_event_metadata(event_type, version, &self.value)?;
+
         Ok(DcpEvent::SystemEvent(SystemEvent {
             vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
             by_seqno,
             event_type,
             version,
             key: self.key,
             value: self.value,
+            metadata,
         }))
+    }
+
+    fn decode_prepare(self, decompress_snappy: bool) -> Result<DcpEvent> {
+        if self.extras.len() < 31 {
+            return Err(DcpError::Protocol(format!(
+                "DCP_PREPARE extras too short: {} bytes (expected >= 31)",
+                self.extras.len()
+            )));
+        }
+        let by_seqno = read_be_u64(&self.extras, 0)?;
+        let rev_seqno = read_be_u64(&self.extras, 8)?;
+        let flags = read_be_u32(&self.extras, 16)?;
+        let expiration = read_be_u32(&self.extras, 20)?;
+        let lock_time = read_be_u32(&self.extras, 24)?;
+        let nru = self.extras[28];
+        let deleted = self.extras[29] != 0;
+        let durability = DurabilityLevel::from(self.extras[30]);
+
+        let (value, datatype) = maybe_decompress(self.value, self.datatype, decompress_snappy)?;
+
+        Ok(DcpEvent::Prepare(PrepareEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            collection_id: self.collection_id,
+            key: self.key,
+            value,
+            cas: self.cas,
+            by_seqno,
+            rev_seqno,
+            flags,
+            expiration,
+            lock_time,
+            datatype,
+            nru,
+            deleted,
+            durability,
+        }))
+    }
+
+    fn decode_commit(self) -> Result<DcpEvent> {
+        if self.extras.len() < 16 {
+            return Err(DcpError::Protocol(format!(
+                "DCP_COMMIT extras too short: {} bytes (expected 16)",
+                self.extras.len()
+            )));
+        }
+        let prepared_seqno = read_be_u64(&self.extras, 0)?;
+        let commit_seqno = read_be_u64(&self.extras, 8)?;
+        Ok(DcpEvent::Commit(CommitEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            collection_id: self.collection_id,
+            key: self.key,
+            prepared_seqno,
+            commit_seqno,
+        }))
+    }
+
+    fn decode_abort(self) -> Result<DcpEvent> {
+        if self.extras.len() < 16 {
+            return Err(DcpError::Protocol(format!(
+                "DCP_ABORT extras too short: {} bytes (expected 16)",
+                self.extras.len()
+            )));
+        }
+        let prepared_seqno = read_be_u64(&self.extras, 0)?;
+        let abort_seqno = read_be_u64(&self.extras, 8)?;
+        Ok(DcpEvent::Abort(AbortEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            collection_id: self.collection_id,
+            key: self.key,
+            prepared_seqno,
+            abort_seqno,
+        }))
+    }
+
+    fn decode_oso_snapshot(self) -> Result<DcpEvent> {
+        if self.extras.len() < 4 {
+            return Err(DcpError::Protocol(format!(
+                "DCP_OSO_SNAPSHOT extras too short: {} bytes (expected 4)",
+                self.extras.len()
+            )));
+        }
+        let flags = OsoSnapshotFlags::from(read_be_u32(&self.extras, 0)?);
+        Ok(DcpEvent::OsoSnapshot(OsoSnapshotEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            flags,
+        }))
+    }
+
+    fn decode_set_vbucket_state(self) -> Result<DcpEvent> {
+        if self.extras.is_empty() {
+            return Err(DcpError::Protocol(
+                "DCP_SET_VBUCKET_STATE missing 1-byte state extra".to_owned(),
+            ));
+        }
+        let state = VBucketState::from(self.extras[0]);
+        Ok(DcpEvent::SetVBucketState(SetVBucketStateEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            state,
+            metadata: self.value,
+        }))
+    }
+
+    fn decode_cache_transfer(self, decompress_snappy: bool) -> Result<DcpEvent> {
+        if self.value.len() < CACHE_TRANSFER_PAYLOAD_LEN + 2 {
+            return Err(DcpError::Protocol(format!(
+                "DCP_CACHE_TRANSFER body too short: {} bytes (minimum {})",
+                self.value.len(),
+                CACHE_TRANSFER_PAYLOAD_LEN + 2
+            )));
+        }
+
+        let mut items = Vec::new();
+        let mut pos = 0usize;
+        while pos < self.value.len() {
+            if self.value.len() - pos < CACHE_TRANSFER_PAYLOAD_LEN {
+                return Err(DcpError::Protocol(format!(
+                    "truncated DCP_CACHE_TRANSFER header at offset {pos}"
+                )));
+            }
+            let hdr = &self.value[pos..pos + CACHE_TRANSFER_PAYLOAD_LEN];
+            let cas = read_be_u64(hdr, 0)?;
+            let by_seqno = read_be_u64(hdr, 8)?;
+            let rev_seqno = read_be_u64(hdr, 16)?;
+            let value_len = read_be_u32(hdr, 24)? as usize;
+            let flags = read_be_u32(hdr, 28)?;
+            let expiration = read_be_u32(hdr, 32)?;
+            let key_len = usize::from(read_be_u16(hdr, 36)?);
+            let raw_datatype = DataType(hdr[38]);
+            let cache_hint = hdr[39];
+
+            if key_len < 2 {
+                return Err(DcpError::Protocol(format!(
+                    "invalid DCP_CACHE_TRANSFER key_len {key_len} (minimum 2)"
+                )));
+            }
+
+            let record_len = CACHE_TRANSFER_PAYLOAD_LEN
+                .checked_add(key_len)
+                .and_then(|n| n.checked_add(value_len))
+                .ok_or_else(|| {
+                    DcpError::Protocol(
+                        "DCP_CACHE_TRANSFER record length overflows usize".to_owned(),
+                    )
+                })?;
+            if self.value.len() - pos < record_len {
+                return Err(DcpError::Protocol(format!(
+                    "truncated DCP_CACHE_TRANSFER item at offset {pos}: need {record_len} bytes, have {}",
+                    self.value.len() - pos
+                )));
+            }
+
+            let key_start = pos + CACHE_TRANSFER_PAYLOAD_LEN;
+            let val_start = key_start + key_len;
+            let raw_key = &self.value[key_start..val_start];
+            let (collection_id, consumed) = decode_uleb128_u32(raw_key)?;
+            let key = raw_key[consumed..].to_vec();
+
+            let raw_val = self.value[val_start..val_start + value_len].to_vec();
+            let (value, datatype) = maybe_decompress(raw_val, raw_datatype, decompress_snappy)?;
+
+            items.push(CacheTransferItem {
+                collection_id,
+                key,
+                value,
+                cas,
+                by_seqno,
+                rev_seqno,
+                flags,
+                expiration,
+                datatype,
+                cache_hint,
+            });
+            pos += record_len;
+        }
+
+        Ok(DcpEvent::CacheTransfer(CacheTransferEvent {
+            vbucket: self.vbucket,
+            stream_id: self.frames.stream_id,
+            items,
+        }))
+    }
+}
+
+fn split_ext_meta(mut value: Vec<u8>, nmeta: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if nmeta == 0 {
+        return Ok((value, Vec::new()));
+    }
+    if nmeta > value.len() {
+        return Err(DcpError::Protocol(format!(
+            "extended metadata size {nmeta} exceeds packet value length {}",
+            value.len()
+        )));
+    }
+    let ext_meta = value.split_off(value.len() - nmeta);
+    Ok((value, ext_meta))
+}
+
+fn parse_system_event_metadata(
+    event_type: SystemEventType,
+    version: u8,
+    value: &[u8],
+) -> Result<Option<SystemEventMetadata>> {
+    // Version 2 payloads are FlatBuffers binary blobs (preserved raw in `SystemEvent::value`).
+    if version >= 2 || value.is_empty() {
+        return Ok(None);
+    }
+
+    match (event_type, version) {
+        (SystemEventType::CreateCollection | SystemEventType::DropCollection, 0)
+            if value.len() >= 16 =>
+        {
+            Ok(Some(SystemEventMetadata {
+                manifest_uid: read_be_u64(value, 0)?,
+                scope_id: read_be_u32(value, 8)?,
+                collection_id: Some(read_be_u32(value, 12)?),
+                max_ttl: None,
+            }))
+        }
+        (SystemEventType::CreateCollection, 1) if value.len() >= 20 => {
+            Ok(Some(SystemEventMetadata {
+                manifest_uid: read_be_u64(value, 0)?,
+                scope_id: read_be_u32(value, 8)?,
+                collection_id: Some(read_be_u32(value, 12)?),
+                max_ttl: Some(read_be_u32(value, 16)?),
+            }))
+        }
+        (SystemEventType::CreateScope | SystemEventType::DropScope, 0) if value.len() >= 12 => {
+            Ok(Some(SystemEventMetadata {
+                manifest_uid: read_be_u64(value, 0)?,
+                scope_id: read_be_u32(value, 8)?,
+                collection_id: None,
+                max_ttl: None,
+            }))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -834,9 +1218,9 @@ fn encode_frames(
 
     if let Some(ctx) = &frames.open_tracing {
         ensure_req_frame(magic, "open_tracing")?;
-        if !features.contains(HelloFeature::OpenTracing) {
+        if !features.contains(HelloFeature::Tracing) {
             return Err(DcpError::Protocol(
-                "cannot encode open_tracing frame without OpenTracing feature".to_owned(),
+                "cannot encode open_tracing frame without Tracing feature".to_owned(),
             ));
         }
         write_frame_header(out, 3, ctx.len())?;
@@ -910,6 +1294,11 @@ fn ensure_res_frame(magic: Magic, name: &str) -> Result<()> {
     }
 }
 
+/// Decompresses a Snappy-compressed document blob when enabled.
+///
+/// Per Couchbase `Document.md` and `kv_engine/xattr/utils.cc`, when both `SNAPPY` and `XATTR`
+/// datatype bits are set, the *entire* blob (`[4B xattr_len][xattrs][body]`) is compressed as a
+/// single Snappy stream; therefore Snappy inflation always happens first.
 #[cfg(feature = "snappy")]
 fn maybe_decompress(
     value: Vec<u8>,
@@ -918,30 +1307,6 @@ fn maybe_decompress(
 ) -> Result<(Vec<u8>, DataType)> {
     if !decompress || !datatype.is_snappy() || value.is_empty() {
         return Ok((value, datatype));
-    }
-
-    if datatype.has_xattrs() {
-        if value.len() < 4 {
-            return Err(DcpError::Decompression(
-                "xattr-framed snappy payload shorter than 4 bytes".to_owned(),
-            ));
-        }
-        let xattr_len = read_be_u32(&value, 0)? as usize;
-        let prefix_len = 4usize
-            .checked_add(xattr_len)
-            .ok_or_else(|| DcpError::Decompression("xattr section length overflow".to_owned()))?;
-        if prefix_len > value.len() {
-            return Err(DcpError::Decompression(format!(
-                "xattr section length {prefix_len} exceeds value length {}",
-                value.len()
-            )));
-        }
-        let compressed_body = &value[prefix_len..];
-        let body = decompress_snappy_checked(compressed_body)?;
-        let mut combined = Vec::with_capacity(prefix_len + body.len());
-        combined.extend_from_slice(&value[..prefix_len]);
-        combined.extend_from_slice(&body);
-        return Ok((combined, datatype.without_snappy()));
     }
 
     let decompressed = decompress_snappy_checked(&value)?;
@@ -982,16 +1347,18 @@ mod tests {
         f.insert(HelloFeature::Collections);
         f.insert(HelloFeature::AltRequests);
         f.insert(HelloFeature::SyncReplication);
-        f.insert(HelloFeature::OpenTracing);
         f.insert(HelloFeature::PreserveExpiry);
         f.insert(HelloFeature::Tracing);
         f.insert(HelloFeature::Snappy);
+        f.insert(HelloFeature::DcpSkipDeletesInInitialBackfill);
         f
     }
 
     #[test]
     fn roundtrip_collection_id_multibyte_key() {
         let features = all_features();
+        assert!(features.contains(HelloFeature::DcpSkipDeletesInInitialBackfill));
+
         let pkt = Packet {
             magic: Magic::ClientRequest,
             command: cmd::DCP_MUTATION,
@@ -999,7 +1366,7 @@ mod tests {
             vbucket: 77,
             opaque: 1234,
             cas: 0xdead_beef_cafe_babe,
-            collection_id: 300, // >= 128 tests multi-byte ULEB128!
+            collection_id: 300,
             key: b"order::42".to_vec(),
             extras: vec![1u8; 31],
             value: br#"{"ok":true}"#.to_vec(),
@@ -1021,7 +1388,6 @@ mod tests {
     fn roundtrip_request_and_response_framing_extras() {
         let features = all_features();
 
-        // Request framing extras (barrier, durability+timeout, stream_id, tracing, impersonation, preserve_expiry)
         let req = Packet {
             magic: Magic::ClientRequest,
             command: cmd::DCP_MUTATION,
@@ -1038,7 +1404,7 @@ mod tests {
                     timeout_ms: Some(2500),
                 }),
                 stream_id: Some(42),
-                open_tracing: Some(vec![0xaa; 20]), // >= 15 tests extended length!
+                open_tracing: Some(vec![0xaa; 20]),
                 user_impersonation: Some(b"alice".to_vec()),
                 preserve_expiry: true,
                 ..FramingExtras::default()
@@ -1053,7 +1419,6 @@ mod tests {
         assert_eq!(dec.collection_id, 9);
         assert_eq!(dec.key, b"k");
 
-        // Response framing extras (server_duration, read_units, write_units)
         let res = Packet {
             magic: Magic::ServerResponse,
             command: cmd::HELLO,
@@ -1078,37 +1443,37 @@ mod tests {
         let mut scratch = Vec::new();
         let f = NegotiatedFeatures::empty();
 
-        // Unknown magic
         let mut bad_magic = [0u8; HEADER_LEN];
         bad_magic[0] = 0x99;
         assert!(Packet::read_from(&mut Cursor::new(&bad_magic), f, &mut scratch).is_err());
 
-        // key_len + ext_len > body_len
         let mut bad_lens = [0u8; HEADER_LEN];
         bad_lens[0] = Magic::ClientRequest.as_u8();
         bad_lens[2..4].copy_from_slice(&100u16.to_be_bytes());
         bad_lens[8..12].copy_from_slice(&10u32.to_be_bytes());
         assert!(Packet::read_from(&mut Cursor::new(&bad_lens), f, &mut scratch).is_err());
 
-        // Truncated frame body
         let mut bad_frame = vec![0u8; HEADER_LEN + 2];
         bad_frame[0] = Magic::AltClientRequest.as_u8();
-        bad_frame[2] = 2; // frames_len = 2
+        bad_frame[2] = 2;
         bad_frame[8..12].copy_from_slice(&2u32.to_be_bytes());
-        bad_frame[HEADER_LEN] = 0x25; // type 2, len 5 (exceeds 2 bytes!)
+        bad_frame[HEADER_LEN] = 0x25;
         assert!(Packet::read_from(&mut Cursor::new(&bad_frame), f, &mut scratch).is_err());
     }
 
     #[test]
     #[allow(clippy::too_many_lines)]
     fn decodes_all_dcp_event_variants() {
-        // Mutation
+        // Mutation with nmeta and stream_id
         let mut m_extras = vec![0u8; 31];
         m_extras[0..8].copy_from_slice(&10u64.to_be_bytes());
         m_extras[8..16].copy_from_slice(&2u64.to_be_bytes());
         m_extras[16..20].copy_from_slice(&0x0200_0000u32.to_be_bytes());
         m_extras[20..24].copy_from_slice(&60u32.to_be_bytes());
+        m_extras[28..30].copy_from_slice(&3u16.to_be_bytes());
         m_extras[30] = 0xff;
+        let mut m_val = br#"{"a":1}"#.to_vec();
+        m_val.extend_from_slice(b"ext");
         let m_pkt = Packet {
             command: cmd::DCP_MUTATION,
             vbucket: 5,
@@ -1117,19 +1482,26 @@ mod tests {
             datatype: DataType(DataType::JSON),
             key: b"doc1".to_vec(),
             extras: m_extras,
-            value: br#"{"a":1}"#.to_vec(),
+            value: m_val,
+            frames: FramingExtras {
+                stream_id: Some(7),
+                ..FramingExtras::default()
+            },
             ..Packet::default()
         };
         let Some(DcpEvent::Mutation(m)) = m_pkt.into_dcp_event(true).unwrap() else {
             panic!("expected Mutation");
         };
         assert_eq!(m.vbucket, 5);
+        assert_eq!(m.stream_id, Some(7));
         assert_eq!(m.collection_id, 12);
         assert_eq!(m.by_seqno, 10);
         assert_eq!(m.expiration, 60);
+        assert_eq!(m.value, br#"{"a":1}"#);
+        assert_eq!(m.ext_meta, b"ext");
         assert!(m.is_json());
 
-        // Deletion with delete_time (21 bytes)
+        // Deletion V2 with delete_time (21 bytes)
         let mut d_extras = vec![0u8; 21];
         d_extras[0..8].copy_from_slice(&11u64.to_be_bytes());
         d_extras[8..16].copy_from_slice(&3u64.to_be_bytes());
@@ -1163,7 +1535,7 @@ mod tests {
             Some(DcpEvent::Expiration(e)) if e.by_seqno == 12 && e.delete_time == 1_700_000_010
         ));
 
-        // SnapshotMarker v1 & v2
+        // SnapshotMarker V1, V2.0 (version=0x00), and V2.2 (version=0x02)
         let mut s1 = vec![0u8; 20];
         s1[0..8].copy_from_slice(&1u64.to_be_bytes());
         s1[8..16].copy_from_slice(&50u64.to_be_bytes());
@@ -1176,32 +1548,61 @@ mod tests {
         };
         assert!(matches!(
             s1_pkt.into_dcp_event(true).unwrap(),
-            Some(DcpEvent::SnapshotMarker(sm)) if sm.start_seqno == 1 && sm.end_seqno == 50 && sm.flags.is_disk()
+            Some(DcpEvent::SnapshotMarker(sm))
+                if sm.start_seqno == 1 && sm.end_seqno == 50 && sm.flags.is_disk()
         ));
 
-        let mut s2_val = vec![0u8; 36];
-        s2_val[0..8].copy_from_slice(&51u64.to_be_bytes());
-        s2_val[8..16].copy_from_slice(&100u64.to_be_bytes());
-        s2_val[16..20].copy_from_slice(&SnapshotFlags::MEMORY.to_be_bytes());
-        s2_val[20..28].copy_from_slice(&99u64.to_be_bytes());
-        s2_val[28..36].copy_from_slice(&98u64.to_be_bytes());
-        let s2_pkt = Packet {
+        let mut s20_val = vec![0u8; 36];
+        s20_val[0..8].copy_from_slice(&51u64.to_be_bytes());
+        s20_val[8..16].copy_from_slice(&100u64.to_be_bytes());
+        s20_val[16..20]
+            .copy_from_slice(&(SnapshotFlags::MEMORY | SnapshotFlags::HISTORY).to_be_bytes());
+        s20_val[20..28].copy_from_slice(&99u64.to_be_bytes());
+        s20_val[28..36].copy_from_slice(&98u64.to_be_bytes());
+        let s20_pkt = Packet {
             command: cmd::DCP_SNAPSHOT_MARKER,
             vbucket: 2,
-            extras: vec![1],
-            value: s2_val,
+            extras: vec![0x00],
+            value: s20_val,
             ..Packet::default()
         };
         assert!(matches!(
-            s2_pkt.into_dcp_event(true).unwrap(),
+            s20_pkt.into_dcp_event(true).unwrap(),
             Some(DcpEvent::SnapshotMarker(sm))
                 if sm.start_seqno == 51
                     && sm.end_seqno == 100
+                    && sm.flags.is_history()
                     && sm.max_visible_seqno == Some(99)
                     && sm.high_completed_seqno == Some(98)
+                    && sm.purge_seqno.is_none()
         ));
 
-        // StreamEnd, SeqnoAdvanced, SystemEvent
+        let mut s22_val = vec![0u8; 52];
+        s22_val[0..8].copy_from_slice(&101u64.to_be_bytes());
+        s22_val[8..16].copy_from_slice(&200u64.to_be_bytes());
+        s22_val[16..20].copy_from_slice(
+            &(SnapshotFlags::DISK | SnapshotFlags::MAY_CONTAIN_DUPLICATES).to_be_bytes(),
+        );
+        s22_val[20..28].copy_from_slice(&199u64.to_be_bytes());
+        s22_val[28..36].copy_from_slice(&198u64.to_be_bytes());
+        s22_val[36..44].copy_from_slice(&15u64.to_be_bytes());
+        s22_val[44..52].copy_from_slice(&197u64.to_be_bytes());
+        let s22_pkt = Packet {
+            command: cmd::DCP_SNAPSHOT_MARKER,
+            vbucket: 2,
+            extras: vec![0x02],
+            value: s22_val,
+            ..Packet::default()
+        };
+        assert!(matches!(
+            s22_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::SnapshotMarker(sm))
+                if sm.flags.may_contain_duplicates()
+                    && sm.purge_seqno == Some(15)
+                    && sm.high_prepared_seqno == Some(197)
+        ));
+
+        // StreamEnd, SeqnoAdvanced, SystemEvent (v1 CreateCollection with max_ttl)
         let se_pkt = Packet {
             command: cmd::DCP_STREAM_END,
             vbucket: 3,
@@ -1228,17 +1629,205 @@ mod tests {
         sys_ex[0..8].copy_from_slice(&700u64.to_be_bytes());
         sys_ex[8..12].copy_from_slice(&0u32.to_be_bytes());
         sys_ex[12] = 1;
+        let mut sys_val = Vec::new();
+        sys_val.extend_from_slice(&2u64.to_be_bytes());
+        sys_val.extend_from_slice(&8u32.to_be_bytes());
+        sys_val.extend_from_slice(&12u32.to_be_bytes());
+        sys_val.extend_from_slice(&72_000u32.to_be_bytes());
         let sys_pkt = Packet {
             command: cmd::DCP_SYSTEM_EVENT,
             vbucket: 4,
             extras: sys_ex,
             key: b"orders".to_vec(),
+            value: sys_val,
+            ..Packet::default()
+        };
+        let Some(DcpEvent::SystemEvent(sy)) = sys_pkt.into_dcp_event(true).unwrap() else {
+            panic!("expected SystemEvent");
+        };
+        assert_eq!(sy.by_seqno, 700);
+        assert_eq!(sy.event_type, SystemEventType::CreateCollection);
+        assert_eq!(
+            sy.metadata,
+            Some(SystemEventMetadata {
+                manifest_uid: 2,
+                scope_id: 8,
+                collection_id: Some(12),
+                max_ttl: Some(72_000),
+            })
+        );
+
+        // Prepare, Commit, Abort
+        let mut p_ex = vec![0u8; 31];
+        p_ex[0..8].copy_from_slice(&4u64.to_be_bytes());
+        p_ex[8..16].copy_from_slice(&1u64.to_be_bytes());
+        p_ex[28] = 0;
+        p_ex[29] = 0;
+        p_ex[30] = 1; // Majority
+        let p_pkt = Packet {
+            command: cmd::DCP_PREPARE,
+            vbucket: 9,
+            collection_id: 8,
+            key: b"hello".to_vec(),
+            extras: p_ex,
+            value: b"world".to_vec(),
+            ..Packet::default()
+        };
+        let Some(DcpEvent::Prepare(p)) = p_pkt.into_dcp_event(true).unwrap() else {
+            panic!("expected Prepare");
+        };
+        assert_eq!(p.by_seqno, 4);
+        assert_eq!(p.durability, DurabilityLevel::Majority);
+        assert!(!p.deleted);
+        assert_eq!(p.value, b"world");
+
+        let mut c_ex = vec![0u8; 16];
+        c_ex[0..8].copy_from_slice(&4u64.to_be_bytes());
+        c_ex[8..16].copy_from_slice(&5u64.to_be_bytes());
+        let c_pkt = Packet {
+            command: cmd::DCP_COMMIT,
+            vbucket: 9,
+            collection_id: 8,
+            key: b"hello".to_vec(),
+            extras: c_ex,
             ..Packet::default()
         };
         assert!(matches!(
-            sys_pkt.into_dcp_event(true).unwrap(),
-            Some(DcpEvent::SystemEvent(sy)) if sy.by_seqno == 700 && sy.event_type == SystemEventType::CreateCollection
+            c_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::Commit(c)) if c.prepared_seqno == 4 && c.commit_seqno == 5
         ));
+
+        let mut a_ex = vec![0u8; 16];
+        a_ex[0..8].copy_from_slice(&6u64.to_be_bytes());
+        a_ex[8..16].copy_from_slice(&7u64.to_be_bytes());
+        let a_pkt = Packet {
+            command: cmd::DCP_ABORT,
+            vbucket: 9,
+            collection_id: 8,
+            key: b"hello".to_vec(),
+            extras: a_ex,
+            ..Packet::default()
+        };
+        assert!(matches!(
+            a_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::Abort(a)) if a.prepared_seqno == 6 && a.abort_seqno == 7
+        ));
+
+        // OSO Snapshot, Flush, SetVBucketState, CacheTransfer, CacheTransferEnd
+        let oso_pkt = Packet {
+            command: cmd::DCP_OSO_SNAPSHOT,
+            vbucket: 10,
+            extras: 1u32.to_be_bytes().to_vec(),
+            ..Packet::default()
+        };
+        assert!(matches!(
+            oso_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::OsoSnapshot(o)) if o.flags == OsoSnapshotFlags::Start
+        ));
+
+        let fl_pkt = Packet {
+            command: cmd::DCP_FLUSH,
+            vbucket: 10,
+            ..Packet::default()
+        };
+        assert!(matches!(
+            fl_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::Flush(fl)) if fl.vbucket == 10
+        ));
+
+        let sv_pkt = Packet {
+            command: cmd::DCP_SET_VBUCKET_STATE,
+            vbucket: 10,
+            extras: vec![0x01],
+            value: br#"{"next_expected_state":"active"}"#.to_vec(),
+            ..Packet::default()
+        };
+        assert!(matches!(
+            sv_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::SetVBucketState(sv)) if sv.state == VBucketState::Active
+        ));
+
+        // CacheTransfer with 2 packed items (one with value, one key-only)
+        let mut ct_body = Vec::new();
+        // Item 1: cid=8 (1 byte uleb128) + "hello" = 6 bytes, val="world" (5 bytes)
+        ct_body.extend_from_slice(&0x1111u64.to_be_bytes());
+        ct_body.extend_from_slice(&4u64.to_be_bytes());
+        ct_body.extend_from_slice(&1u64.to_be_bytes());
+        ct_body.extend_from_slice(&5u32.to_be_bytes());
+        ct_body.extend_from_slice(&0u32.to_be_bytes());
+        ct_body.extend_from_slice(&0u32.to_be_bytes());
+        ct_body.extend_from_slice(&6u16.to_be_bytes());
+        ct_body.push(DataType::RAW);
+        ct_body.push(0x0a);
+        ct_body.push(0x08);
+        ct_body.extend_from_slice(b"hello");
+        ct_body.extend_from_slice(b"world");
+        // Item 2: cid=0 + "k2" = 3 bytes, val_len=0 (key-only downgrade preserving JSON datatype)
+        ct_body.extend_from_slice(&0x2222u64.to_be_bytes());
+        ct_body.extend_from_slice(&9u64.to_be_bytes());
+        ct_body.extend_from_slice(&2u64.to_be_bytes());
+        ct_body.extend_from_slice(&0u32.to_be_bytes());
+        ct_body.extend_from_slice(&0u32.to_be_bytes());
+        ct_body.extend_from_slice(&0u32.to_be_bytes());
+        ct_body.extend_from_slice(&3u16.to_be_bytes());
+        ct_body.push(DataType::JSON);
+        ct_body.push(0x05);
+        ct_body.push(0x00);
+        ct_body.extend_from_slice(b"k2");
+
+        let ct_pkt = Packet {
+            command: cmd::DCP_CACHE_TRANSFER,
+            vbucket: 11,
+            value: ct_body,
+            ..Packet::default()
+        };
+        let Some(DcpEvent::CacheTransfer(ct)) = ct_pkt.into_dcp_event(true).unwrap() else {
+            panic!("expected CacheTransfer");
+        };
+        assert_eq!(ct.items.len(), 2);
+        assert_eq!(ct.items[0].collection_id, 8);
+        assert_eq!(ct.items[0].key, b"hello");
+        assert_eq!(ct.items[0].value, b"world");
+        assert_eq!(ct.items[0].cache_hint, 0x0a);
+        assert_eq!(ct.items[1].collection_id, 0);
+        assert_eq!(ct.items[1].key, b"k2");
+        assert_eq!(ct.items[1].value, Vec::<u8>::new());
+        assert!(ct.items[1].is_json());
+
+        let cte_pkt = Packet {
+            command: cmd::DCP_CACHE_TRANSFER_END,
+            vbucket: 11,
+            ..Packet::default()
+        };
+        assert!(matches!(
+            cte_pkt.into_dcp_event(true).unwrap(),
+            Some(DcpEvent::CacheTransferEnd(cte)) if cte.vbucket == 11
+        ));
+
+        // GET_ALL_VB_SEQNOS parser
+        let mut seq_val = Vec::new();
+        seq_val.extend_from_slice(&10u16.to_be_bytes());
+        seq_val.extend_from_slice(&21_554u64.to_be_bytes());
+        seq_val.extend_from_slice(&13u16.to_be_bytes());
+        seq_val.extend_from_slice(&99u64.to_be_bytes());
+        let seq_pkt = Packet {
+            command: cmd::GET_ALL_VB_SEQNOS,
+            value: seq_val,
+            ..Packet::default()
+        };
+        assert_eq!(
+            seq_pkt.parse_vbucket_seqnos().unwrap(),
+            vec![
+                VBucketSeqno {
+                    vbucket: 10,
+                    seqno: 21_554
+                },
+                VBucketSeqno {
+                    vbucket: 13,
+                    seqno: 99
+                },
+            ]
+        );
     }
 
     #[cfg(feature = "snappy")]
@@ -1252,7 +1841,7 @@ mod tests {
             datatype: DataType(DataType::JSON | DataType::SNAPPY),
             key: b"k1".to_vec(),
             extras: vec![0u8; 31],
-            value: compressed.clone(),
+            value: compressed,
             ..Packet::default()
         };
         let Some(DcpEvent::Mutation(m)) = pkt.into_dcp_event(true).unwrap() else {
@@ -1262,19 +1851,31 @@ mod tests {
         assert!(!m.datatype.is_snappy());
         assert!(m.is_json());
 
-        // XATTR + SNAPPY: xattr prefix stays uncompressed, trailing body decompresses.
-        let xattr_bytes = b"\x00\x00\x00\x04test";
-        let mut mixed = Vec::new();
-        mixed.extend_from_slice(&(xattr_bytes.len() as u32).to_be_bytes());
-        mixed.extend_from_slice(xattr_bytes);
-        mixed.extend_from_slice(&compressed);
+        // Per Couchbase Document.md & kv_engine/xattr/utils.cc, XATTR+SNAPPY compresses the entire blob.
+        let mut xattr_section = Vec::new();
+        let k = b"meta";
+        let v = br#"{"v":1}"#;
+        xattr_section.extend_from_slice(&((k.len() + 1 + v.len() + 1) as u32).to_be_bytes());
+        xattr_section.extend_from_slice(k);
+        xattr_section.push(0);
+        xattr_section.extend_from_slice(v);
+        xattr_section.push(0);
+
+        let mut uncompressed_blob = Vec::new();
+        uncompressed_blob.extend_from_slice(&(xattr_section.len() as u32).to_be_bytes());
+        uncompressed_blob.extend_from_slice(&xattr_section);
+        uncompressed_blob.extend_from_slice(json);
+
+        let compressed_blob = snap::raw::Encoder::new()
+            .compress_vec(&uncompressed_blob)
+            .unwrap();
 
         let mixed_pkt = Packet {
             command: cmd::DCP_MUTATION,
             datatype: DataType(DataType::JSON | DataType::SNAPPY | DataType::XATTR),
             key: b"k2".to_vec(),
             extras: vec![0u8; 31],
-            value: mixed,
+            value: compressed_blob,
             ..Packet::default()
         };
         let Some(DcpEvent::Mutation(m2)) = mixed_pkt.into_dcp_event(true).unwrap() else {
@@ -1283,5 +1884,10 @@ mod tests {
         assert!(m2.has_xattrs());
         assert!(!m2.datatype.is_snappy());
         assert_eq!(m2.body_without_xattrs(), json);
+        let (xattrs, body) = m2.xattrs().unwrap();
+        assert_eq!(xattrs.len(), 1);
+        assert_eq!(xattrs[0].key_str(), Some("meta"));
+        assert_eq!(xattrs[0].value_str(), Some(r#"{"v":1}"#));
+        assert_eq!(body, json);
     }
 }

@@ -24,26 +24,26 @@ snappy = ["dep:snap"]
 tls = ["dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
-base64 = "0.23"
-getrandom = "0.4"
-hmac = "0.13"
-log = "0.4"
-pbkdf2 = "0.13"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha1 = "0.11"
-sha2 = "0.11"
-subtle = "2.6"
-thiserror = "2.0"
+base64 = "0.23.1"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+log = "0.4.35"
+pbkdf2 = "0.13.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
 
-snap = { version = "1.1", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
-rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
-webpki-roots = { version = "1.0", optional = true }
+snap = { version = "1.1.2", optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1.16.0", features = ["std"], optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 
 [dev-dependencies]
-criterion = { version = "0.8", features = ["html_reports"] }
-env_logger = "0.11"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+env_logger = "0.11.13"
 
 [[bench]]
 name = "protocol"

@@ -27,8 +27,8 @@ jobs:
         include:
           - label: "7.6.2 (CE, 1024 vBuckets)"
             image: "couchbase:community-7.6.2"
-          - label: "8.0.3 (128 vBuckets)"
-            image: "couchbase/server:8.0.3"
+          - label: "8.0.4 (128 vBuckets)"
+            image: "couchbase/server:8.0.4"
     steps:
       - uses: actions/checkout@v7
 
