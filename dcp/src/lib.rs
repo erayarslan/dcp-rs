@@ -1,69 +1,51 @@
-#[path = "io/mod.rs"]
-mod dcp_io;
+//! Low-level synchronous Rust client for the Couchbase Database Change Protocol (DCP).
+//!
+//! `dcp-rs` speaks the Couchbase Memcached/DCP binary protocol directly over buffered synchronous
+//! TCP (with optional pure-Rust TLS via the `tls` feature and Snappy decompression via the
+//! default `snappy` feature), with zero async runtime dependencies and zero global mutable state.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use dcp_rs::{Config, Dcp, DcpEvent};
+//!
+//! fn main() -> dcp_rs::Result<()> {
+//!     let config = Config::builder(["localhost:11210"], "Administrator", "password", "travel-sample")
+//!         .scope("_default")
+//!         .collections(["_default"])
+//!         .group_name("my-dcp-group")
+//!         .build()?;
+//!
+//!     let dcp = Dcp::new(config)?;
+//!     dcp.run(|event| {
+//!         if let DcpEvent::Mutation(m) = event {
+//!             println!("vb={} seqno={} key={:?}", m.vbucket, m.by_seqno, m.key_str());
+//!         }
+//!         Ok(())
+//!     })
+//! }
+//! ```
 
-use crate::dcp_io::client::Client;
-use crate::dcp_io::consts::PacketCallback;
-use crate::dcp_io::couchbase::Couchbase;
-use std::net::TcpStream;
-use std::sync::Arc;
-use std::{io, thread};
+pub mod client;
+pub mod config;
+pub mod connection;
+pub mod error;
+pub mod event;
+pub mod protocol;
+pub mod transport;
 
-pub struct GroupConfig {
-    pub name: String,
-}
-
-pub struct DcpConfig {
-    pub group: GroupConfig,
-}
-
-pub struct Config {
-    pub hosts: Vec<String>,
-    pub username: String,
-    pub password: String,
-    pub bucket: String,
-    pub scope_name: String,
-    pub collection_names: Vec<String>,
-    pub dcp: DcpConfig,
-}
-
-pub struct Dcp {
-    config: Arc<Config>,
-    client: Arc<Client>,
-}
-
-impl Dcp {
-    pub fn new(config: Config) -> io::Result<Self> {
-        let tcp_stream = TcpStream::connect(config.hosts[0].as_str())?;
-        let client: Client = Client::new(tcp_stream);
-
-        Ok(Self {
-            config: Arc::new(config),
-            client: Arc::new(client),
-        })
-    }
-
-    pub fn add_listener(&self, callback: PacketCallback) {
-        self.client.add_listener(callback);
-    }
-
-    pub fn start(&self) -> io::Result<()> {
-        let client = Arc::clone(&self.client);
-        let config = Arc::clone(&self.config);
-
-        thread::spawn(move || {
-            let couchbase = Couchbase::new(&client);
-
-            match couchbase.connect(&config) {
-                Ok(..) => log::info!("stream started"),
-                Err(e) => log::error!("stream cannot started: {}", e),
-            }
-        });
-
-        self.client.start()
-    }
-
-    pub fn stop(&self) -> io::Result<()> {
-        self.client.stop();
-        Ok(())
-    }
-}
+pub use crate::client::{Dcp, DcpHandle, EventCallback};
+#[cfg(feature = "tls")]
+pub use crate::config::TlsConfig;
+pub use crate::config::{
+    AuthMechanism, Config, ConfigBuilder, DcpConfig, DcpPriority, GroupConfig, StreamOffset,
+};
+pub use crate::error::{DcpError, Result, Status};
+pub use crate::event::{
+    DcpEvent, DeletionEvent, ExpirationEvent, FailoverEntry, MutationEvent, SeqnoAdvancedEvent,
+    SnapshotFlags, SnapshotMarkerEvent, StreamEndEvent, SystemEvent,
+};
+pub use crate::protocol::opcodes::{
+    DataType, HelloFeature, Magic, NegotiatedFeatures, StreamEndReason, SystemEventType,
+};
+pub use crate::protocol::packet::{DurabilityFrame, FramingExtras, Packet, UnsupportedFrame};

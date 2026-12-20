@@ -1,170 +1,181 @@
-#[cfg(test)]
-mod tests {
-    use chrono::{NaiveTime, Utc};
-    use dcp_rs::{Config, Dcp, DcpConfig, GroupConfig};
-    use lazy_static::lazy_static;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use testcontainers::{clients, core::WaitFor, Image};
+use dcp_rs::{AuthMechanism, Config, Dcp, DcpEvent, StreamEndReason, StreamOffset};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-    #[derive(Default)]
-    struct CouchbaseImage {
-        volumes: BTreeMap<String, String>,
-        env_vars: BTreeMap<String, String>,
-    }
+fn cb_host() -> String {
+    std::env::var("CB_HOST").unwrap_or_else(|_| "127.0.0.1:11210".to_owned())
+}
 
-    impl Image for CouchbaseImage {
-        type Args = ();
+fn cb_username() -> String {
+    std::env::var("CB_USERNAME").unwrap_or_else(|_| "user".to_owned())
+}
 
-        fn name(&self) -> String {
-            "couchbase/server".to_owned()
-        }
+fn cb_password() -> String {
+    std::env::var("CB_PASSWORD").unwrap_or_else(|_| "123456".to_owned())
+}
 
-        fn tag(&self) -> String {
-            std::env::var("CB_VERSION").unwrap_or_else(|_| "latest".to_owned())
-        }
+fn cb_bucket() -> String {
+    std::env::var("CB_BUCKET").unwrap_or_else(|_| "dcp-test".to_owned())
+}
 
-        fn ready_conditions(&self) -> Vec<WaitFor> {
-            vec![WaitFor::message_on_stdout(
-                "/entrypoint.sh couchbase-server",
-            )]
-        }
+#[test]
+#[ignore = "requires live Couchbase Server (run via `make test-integration`)"]
+fn integration_stream_travel_sample_snapshot() {
+    let _ = env_logger::try_init();
 
-        fn env_vars(&self) -> Box<dyn Iterator<Item = (&String, &String)> + '_> {
-            Box::new(self.env_vars.iter())
-        }
+    let expected: usize = std::env::var("CB_EXPECTED_DOCS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(31_591);
 
-        fn volumes(&self) -> Box<dyn Iterator<Item = (&String, &String)> + '_> {
-            Box::new(self.volumes.iter())
-        }
+    let config = Config::builder([cb_host()], cb_username(), cb_password(), cb_bucket())
+        .scope("_default")
+        .collections(["_default"])
+        .group_name("dcp-rs-integration")
+        .build()
+        .expect("valid config");
 
-        fn entrypoint(&self) -> Option<String> {
-            Some("/config-entrypoint.sh".to_owned())
-        }
+    let dcp = Arc::new(Dcp::new(config).expect("create dcp"));
+    let handle = dcp.handle();
 
-        fn expose_ports(&self) -> Vec<u16> {
-            vec![8091, 8093, 11210]
-        }
-    }
+    let mutations = Arc::new(AtomicUsize::new(0));
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let mut_counter = Arc::clone(&mutations);
+    let snap_counter = Arc::clone(&snapshots);
+    let stop_handle = handle.clone();
 
-    #[test]
-    fn integration() {
-        let _ = env_logger::try_init();
-
-        let username = "user";
-        let password = "123456";
-        let bucket_name = "dcp-test";
-
-        let mut env_vars = BTreeMap::new();
-        env_vars.insert("USERNAME".to_owned(), username.to_owned());
-        env_vars.insert("PASSWORD".to_owned(), password.to_owned());
-        env_vars.insert("BUCKET_NAME".to_owned(), bucket_name.to_owned());
-        env_vars.insert("BUCKET_TYPE".to_owned(), "couchbase".to_owned());
-        env_vars.insert("BUCKET_RAMSIZE".to_owned(), "1024".to_owned());
-        env_vars.insert("CLUSTER_RAMSIZE".to_owned(), "1024".to_owned());
-        env_vars.insert("CLUSTER_INDEX_RAMSIZE".to_owned(), "512".to_owned());
-        env_vars.insert("CLUSTER_EVENTING_RAMSIZE".to_owned(), "256".to_owned());
-        env_vars.insert("CLUSTER_FTS_RAMSIZE".to_owned(), "256".to_owned());
-        env_vars.insert("CLUSTER_ANALYTICS_RAMSIZE".to_owned(), "1024".to_owned());
-        env_vars.insert("INDEX_STORAGE_SETTING".to_owned(), "memopt".to_owned());
-        env_vars.insert("REST_PORT".to_owned(), "8091".to_owned());
-        env_vars.insert("CAPI_PORT".to_owned(), "8092".to_owned());
-        env_vars.insert("QUERY_PORT".to_owned(), "8093".to_owned());
-        env_vars.insert("FTS_PORT".to_owned(), "8094".to_owned());
-        env_vars.insert("MEMCACHED_SSL_PORT".to_owned(), "11207".to_owned());
-        env_vars.insert("MEMCACHED_PORT".to_owned(), "11210".to_owned());
-        env_vars.insert("SSL_REST_PORT".to_owned(), "18091".to_owned());
-
-        let mut volumes = BTreeMap::new();
-        let current_dir = std::env::current_dir().unwrap();
-
-        let entrypoint = current_dir.join("tests/scripts/entrypoint.sh");
-        let entrypoint = entrypoint.to_str().unwrap();
-
-        let entrypoint_5 = current_dir.join("tests/scripts/entrypoint_5.sh");
-        let entrypoint_5 = entrypoint_5.to_str().unwrap();
-
-        let data = current_dir.join("tests/data/travel-sample.zip");
-        let data = data.to_str().unwrap();
-
-        if std::env::var("CB_VERSION")
-            .unwrap_or_else(|_| "latest".to_owned())
-            .starts_with("5")
-        {
-            volumes.insert(entrypoint_5.to_owned(), "/config-entrypoint.sh".to_owned());
-        } else {
-            volumes.insert(entrypoint.to_owned(), "/config-entrypoint.sh".to_owned());
-        }
-        volumes.insert(
-            data.to_owned(),
-            "/opt/couchbase/samples/travel-sample.zip".to_owned(),
-        );
-
-        let image = CouchbaseImage { env_vars, volumes };
-
-        let docker = clients::Cli::default();
-
-        let container = docker.run(image);
-
-        let config = Config {
-            hosts: vec![format!("localhost:{}", container.get_host_port_ipv4(11210))],
-            username: username.to_string(),
-            password: password.to_string(),
-            bucket: bucket_name.to_string(),
-            scope_name: "_default".to_string(),
-            collection_names: vec!["_default".to_string()],
-            dcp: DcpConfig {
-                group: GroupConfig {
-                    name: "group_name".to_string(),
-                },
-            },
-        };
-
-        lazy_static! {
-            static ref COUNTER: Mutex<i32> = Mutex::new(0);
-            static ref FINISH: AtomicBool = AtomicBool::new(false);
-        }
-        let mut start: Box<Option<NaiveTime>> = Box::new(None);
-
-        let dcp = Dcp::new(config).expect("failed to create dcp");
-        dcp.add_listener(Box::new(move |_event| {
-            let mut counter = COUNTER.lock().unwrap();
-            *counter += 1;
-
-            if *counter == 1 {
-                *start = Some(Utc::now().time());
+    let started = Instant::now();
+    let dcp_thread = Arc::clone(&dcp);
+    let worker = thread::spawn(move || {
+        dcp_thread.run(move |event| {
+            match event {
+                DcpEvent::Mutation(m) => {
+                    assert!(!m.key.is_empty(), "mutation key should not be empty");
+                    assert!(m.by_seqno > 0, "mutation seqno should be positive");
+                    let count = mut_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == expected {
+                        stop_handle.stop();
+                    }
+                }
+                DcpEvent::SnapshotMarker(_) => {
+                    snap_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
-
-            log::debug!("counter: {}", *counter);
-
-            if *counter == 31591 {
-                log::info!(
-                    "processed with {}ms",
-                    (Utc::now().time() - start.as_ref().unwrap()).num_milliseconds()
-                );
-                FINISH.store(true, Ordering::Relaxed)
-            }
-
             Ok(())
-        }));
+        })
+    });
 
-        let dcp = Arc::new(dcp);
-        let inner_dcp = Arc::clone(&dcp);
-
-        thread::spawn(move || {
-            if let Err(e) = inner_dcp.start() {
-                log::error!("start error: {}", e);
-                FINISH.store(true, Ordering::Relaxed);
-            }
-        });
-
-        while !FINISH.load(Ordering::Relaxed) {
-            thread::sleep(std::time::Duration::from_secs(1));
-        }
-
-        dcp.stop().expect("failed to stop dcp");
-        assert_eq!(*COUNTER.lock().unwrap(), 31591)
+    // Guard against hanging if fewer than expected documents exist.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while mutations.load(Ordering::Relaxed) < expected && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
     }
+    handle.stop();
+
+    let run_result = worker.join().expect("stream thread panicked");
+    run_result.expect("DCP stream exited with error");
+
+    let got = mutations.load(Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    log::info!(
+        "streamed {got} mutations ({} snapshots) in {:.2}ms ({:.0} docs/s)",
+        snapshots.load(Ordering::Relaxed),
+        elapsed.as_secs_f64() * 1000.0,
+        got as f64 / elapsed.as_secs_f64(),
+    );
+
+    assert_eq!(got, expected, "expected exact document count");
+    assert!(
+        snapshots.load(Ordering::Relaxed) > 0,
+        "expected snapshot markers before mutations"
+    );
+}
+
+#[test]
+#[ignore = "requires live Couchbase Server (run via `make test-integration`)"]
+fn integration_failover_logs_and_finite_vbucket_stream() {
+    let _ = env_logger::try_init();
+
+    let config = Config::builder([cb_host()], cb_username(), cb_password(), cb_bucket())
+        .scope("_default")
+        .collections(["_default"])
+        .group_name("dcp-rs-failover-test")
+        .vbuckets([0u16, 1, 2, 3])
+        .stream_offset(0, StreamOffset::up_to(5))
+        .stream_offset(1, StreamOffset::up_to(5))
+        .stream_offset(2, StreamOffset::up_to(5))
+        .stream_offset(3, StreamOffset::up_to(5))
+        .build()
+        .expect("valid config");
+
+    let dcp = Dcp::new(config).expect("create dcp");
+    let logs = dcp
+        .get_failover_logs(&[0, 1, 2, 3])
+        .expect("fetch failover logs");
+    assert_eq!(logs.len(), 4);
+    for vb in 0..4u16 {
+        assert!(
+            !logs[&vb].is_empty(),
+            "vbucket {vb} should have at least one failover log entry"
+        );
+    }
+
+    let handle = dcp.handle();
+    let ended = Arc::new(AtomicUsize::new(0));
+    let ended_clone = Arc::clone(&ended);
+    let stop_handle = handle.clone();
+
+    dcp.run(move |event| {
+        if let DcpEvent::StreamEnd(se) = event {
+            assert_eq!(se.reason, StreamEndReason::Ok);
+            if ended_clone.fetch_add(1, Ordering::Relaxed) + 1 == 4 {
+                stop_handle.stop();
+            }
+        }
+        Ok(())
+    })
+    .expect("finite stream failed");
+
+    assert_eq!(ended.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+#[ignore = "requires live Couchbase Server (run via `make test-integration`)"]
+fn integration_plain_auth_and_no_value_mode() {
+    let _ = env_logger::try_init();
+
+    let config = Config::builder([cb_host()], cb_username(), cb_password(), cb_bucket())
+        .scope("_default")
+        .collections(["_default"])
+        .group_name("dcp-rs-novalue-test")
+        .auth_mechanism(AuthMechanism::Plain)
+        .no_value(true)
+        .vbuckets([0u16, 1, 2, 3, 4, 5, 6, 7])
+        .build()
+        .expect("valid config");
+
+    let dcp = Dcp::new(config).expect("create dcp");
+    let handle = dcp.handle();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_clone = Arc::clone(&seen);
+    let stop_handle = handle.clone();
+
+    dcp.run(move |event| {
+        if let DcpEvent::Mutation(m) = event {
+            assert!(
+                m.value.is_empty(),
+                "no_value mode should deliver empty values"
+            );
+            if seen_clone.fetch_add(1, Ordering::Relaxed) + 1 >= 10 {
+                stop_handle.stop();
+            }
+        }
+        Ok(())
+    })
+    .expect("no_value stream failed");
+
+    assert!(seen.load(Ordering::Relaxed) >= 10);
 }
