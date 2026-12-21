@@ -580,30 +580,29 @@ fn sync_writes_prepare_commit_abort_snapshot_ack_and_mb46634_flow_control() {
         let abort_bytes = abort.to_bytes(features).unwrap().len();
         write_pkt(&mut stream, &abort, features);
 
-        // Expect auto SnapshotMarker ACK response (opaque=0x5555) and DCP_BUFFER_ACK with +2 MB-46634 bytes!
-        let mut got_snap_ack = false;
-        let mut total_buf_ack = 0usize;
-        for _ in 0..4 {
-            let mut scratch = Vec::new();
-            let Ok(pkt) = Packet::read_from(&mut stream, features, &mut scratch) else {
-                break;
-            };
-            if pkt.command == cmd::DCP_SNAPSHOT_MARKER && pkt.magic.is_response() {
-                assert_eq!(pkt.opaque, 0x5555);
-                assert!(pkt.status.is_success());
-                got_snap_ack = true;
-            } else if pkt.command == cmd::DCP_BUFFER_ACK {
-                total_buf_ack += u32::from_be_bytes(pkt.extras[0..4].try_into().unwrap()) as usize;
-                write_pkt(
-                    &mut stream,
-                    &Packet::response(cmd::DCP_BUFFER_ACK, pkt.opaque, Status::Success),
-                    features,
-                );
-            }
-        }
-        assert!(got_snap_ack, "expected automatic SnapshotMarker ACK");
+        // The abort callback flushes the buffer before the automatic snapshot ACK.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let buffer_ack = read_pkt(&mut stream, features);
+        assert_eq!(buffer_ack.command, cmd::DCP_BUFFER_ACK);
+        assert!(buffer_ack.magic.is_request());
         let expected_bytes = sm_bytes + (prep_bytes + 2) + commit_bytes + abort_bytes;
-        assert_eq!(total_buf_ack, expected_bytes);
+        assert_eq!(
+            u32::from_be_bytes(buffer_ack.extras.try_into().unwrap()) as usize,
+            expected_bytes
+        );
+
+        let snapshot_ack = read_pkt(&mut stream, features);
+        assert_eq!(snapshot_ack.command, cmd::DCP_SNAPSHOT_MARKER);
+        assert!(snapshot_ack.magic.is_response());
+        assert_eq!(snapshot_ack.opaque, sm.opaque);
+        assert!(snapshot_ack.status.is_success());
+
+        // Keep the client connected until both ACKs have reached the server.
+        let mut end = Packet::request(cmd::DCP_STREAM_END, sr_opaque);
+        end.extras = 0u32.to_be_bytes().to_vec();
+        write_pkt(&mut stream, &end, features);
     });
 
     let cfg = Config::builder([addr.to_string()], "u", "p", "b")
@@ -643,8 +642,10 @@ fn sync_writes_prepare_commit_abort_snapshot_ack_and_mb46634_flow_control() {
             DcpEvent::Abort(a) => {
                 saw_abort = true;
                 assert_eq!(a.abort_seqno, 3);
-                // Flush remaining unacked flow-control bytes before exiting so server verifies MB-46634 total!
                 ctx.flush_buffer_ack()?;
+            }
+            DcpEvent::StreamEnd(end) => {
+                assert_eq!(end.reason, StreamEndReason::Ok);
                 ctx.stop();
             }
             _ => {}
