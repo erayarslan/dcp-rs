@@ -1,19 +1,18 @@
-use crate::cluster::{ClusterConfig, ManifestTracker, VBucketCheckpoint};
-use crate::config::{Config, DcpConfig, GroupConfig, StreamOffset};
+use crate::cluster::{ClusterConfig, ManifestTracker, StreamCheckpoints};
+use crate::config::{Config, DcpConfig, GroupConfig};
 use crate::connection::{
-    Connection, NodeCommand, NodeStreamOutcome, ResolvedStreamFilter, StreamContext,
-    TopologySignal, is_tls_enabled,
+    Connection, DeliveryInfo, NodeCommand, NodeStreamOutcome, ResolvedStreamFilter, StreamContext,
 };
 use crate::error::{DcpError, Result};
 use crate::event::{CollectionManifest, DcpEvent, FailoverEntry, VBucketSeqno};
-use crate::protocol::opcodes::{NegotiatedFeatures, StreamEndReason, VBucketState};
-use crate::transport::ShutdownHandle;
+use crate::protocol::opcodes::{NegotiatedFeatures, VBucketState};
+use crate::transport::{ShutdownHandle, ShutdownState};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CLUSTER_CHANNEL_CAPACITY: usize = 4096;
 
@@ -22,9 +21,9 @@ pub type EventCallback = Box<dyn FnMut(DcpEvent) -> Result<()> + Send + 'static>
 
 #[derive(Debug, Default)]
 struct LifecycleState {
-    running: bool,
+    running: Option<thread::ThreadId>,
     stop_requested: bool,
-    shutdowns: Vec<ShutdownHandle>,
+    shutdowns: Vec<Weak<ShutdownState>>,
 }
 
 /// Cloneable, thread-safe control handle for stopping an active [`Dcp`] client from any thread.
@@ -44,20 +43,21 @@ impl DcpHandle {
             guard.stop_requested = true;
             guard.shutdowns.clone()
         };
-        for handle in shutdowns {
+        for handle in shutdowns.iter().filter_map(Weak::upgrade) {
             handle.shutdown();
         }
         cvar.notify_all();
     }
 
     /// Signals stop and blocks until the active [`Dcp::start`] / [`Dcp::run`] call exits.
+    /// From inside the listener this signals stop and returns immediately.
     pub fn stop_and_wait(&self) {
         self.stop();
         let (lock, cvar) = &*self.state;
         let mut guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.running {
+        while guard.running.is_some_and(|id| id != thread::current().id()) {
             guard = cvar
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -71,7 +71,7 @@ impl DcpHandle {
             .stop_requested
     }
 
-    fn register_shutdown(&self, handle: ShutdownHandle) -> bool {
+    fn register_shutdown(&self, handle: &ShutdownHandle) -> bool {
         let (lock, _) = &*self.state;
         let mut guard = lock
             .lock()
@@ -80,7 +80,8 @@ impl DcpHandle {
             handle.shutdown();
             return false;
         }
-        guard.shutdowns.push(handle);
+        guard.shutdowns.retain(|s| s.strong_count() > 0);
+        guard.shutdowns.push(handle.downgrade());
         true
     }
 }
@@ -179,7 +180,6 @@ impl Dcp {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
     fn start_with_control<F>(&self, listener: &mut F) -> Result<()>
     where
         F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
@@ -202,12 +202,33 @@ impl Dcp {
             if guard.stop_requested {
                 return Ok(());
             }
-            guard.running = true;
+            guard.running = Some(thread::current().id());
             guard.shutdowns.clear();
         }
 
+        let mut listener_failed = false;
+        let result = self.run_session(&handle, &mut |event, ctx| {
+            let result = listener(event, ctx);
+            listener_failed = result.is_err();
+            result
+        });
+        match result {
+            Err(DcpError::Closed | DcpError::Io(_))
+                if !listener_failed && handle.is_stop_requested() =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_session<F>(&self, handle: &DcpHandle, listener: &mut F) -> Result<()>
+    where
+        F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
+    {
         let mut conn = Connection::connect(&self.config)?;
-        if !handle.register_shutdown(conn.shutdown_handle()) {
+        if !handle.register_shutdown(&conn.shutdown_handle()) {
             return Ok(());
         }
 
@@ -218,16 +239,25 @@ impl Dcp {
         let cluster_config = if should_fetch_cluster_config {
             match conn.get_cluster_config() {
                 Ok(cfg) => Some(cfg),
-                Err(e) => {
+                Err(e @ DcpError::ServerStatus { .. }) => {
                     log::debug!("GET_CLUSTER_CONFIG unavailable ({e}); using single-node fallback");
                     None
                 }
+                Err(e) => return Err(e),
             }
         } else {
             None
         };
 
         let vbuckets: Vec<u16> = if let Some(list) = &self.config.vbuckets {
+            if let Some(count) = cluster_config.as_ref().map(ClusterConfig::num_vbuckets)
+                && count > 0
+                && list.iter().any(|vb| *vb >= count)
+            {
+                return Err(DcpError::Config(format!(
+                    "selected vbucket outside bucket range 0..{count}"
+                )));
+            }
             list.clone()
         } else if let Some(cfg) = &cluster_config
             && cfg.num_vbuckets() > 0
@@ -237,21 +267,7 @@ impl Dcp {
             (0..1024u16).collect()
         };
 
-        let checkpoints: HashMap<u16, VBucketCheckpoint> = vbuckets
-            .iter()
-            .map(|&vb| {
-                let offset = self
-                    .config
-                    .stream_offsets
-                    .get(&vb)
-                    .copied()
-                    .unwrap_or_else(|| {
-                        StreamOffset::from_beginning()
-                            .with_flags(self.config.dcp.default_stream_flags)
-                    });
-                (vb, VBucketCheckpoint::new(offset))
-            })
-            .collect();
+        let checkpoints = StreamCheckpoints::new(&self.config, &vbuckets)?;
 
         let (filter, filter_uid, initial_manifest) =
             conn.resolve_stream_filter_with_manifest(&self.config)?;
@@ -261,7 +277,7 @@ impl Dcp {
             .unwrap_or(0)
             .max(filter_uid);
 
-        let use_tls = is_tls_enabled(&self.config);
+        let use_tls = self.config.tls_enabled();
         let seed_host = conn.connected_host().to_owned();
 
         // Check whether all target vBuckets reside on the already-connected seed node.
@@ -289,7 +305,7 @@ impl Dcp {
             );
             return run_cluster_orchestrator(
                 &self.config,
-                &handle,
+                handle,
                 &seed_host,
                 Some(conn),
                 cc,
@@ -319,7 +335,6 @@ impl Dcp {
             initial_manifest,
             None,
             listener,
-            &mut |_| Ok(false),
         )?;
 
         match outcome {
@@ -343,7 +358,7 @@ impl Dcp {
                 );
                 run_cluster_orchestrator(
                     &self.config,
-                    &handle,
+                    handle,
                     &seed_host,
                     None,
                     cluster_config,
@@ -445,21 +460,41 @@ impl Dcp {
     }
 }
 
-enum WorkerMessage {
+struct WorkerMessage {
+    // Arc identity distinguishes successive connections to the same address.
+    source: Arc<str>,
+    payload: WorkerPayload,
+}
+
+enum WorkerPayload {
     Event {
         event: DcpEvent,
+        delivery: DeliveryInfo,
     },
-    Topology {
-        node: String,
-        signal: TopologySignal,
-    },
-    Disconnected {
-        node: String,
-        err: Option<DcpError>,
-    },
+    Disconnected(Option<DcpError>),
+}
+
+// Never wait indefinitely on a full queue: the coordinator may be joining
+// this worker during shutdown or rebalance instead of consuming events.
+fn send_to_coordinator(
+    tx: &SyncSender<WorkerMessage>,
+    shutdown: &ShutdownHandle,
+    mut msg: WorkerMessage,
+) -> Result<()> {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(pending)) if !shutdown.is_closed() => {
+                msg = pending;
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            Err(_) => return Err(DcpError::Closed),
+        }
+    }
 }
 
 struct NodeWorker {
+    source: Arc<str>,
     cmd_tx: Sender<NodeCommand>,
     shutdown: ShutdownHandle,
     features: NegotiatedFeatures,
@@ -472,6 +507,7 @@ impl NodeWorker {
         self.shutdown.shutdown();
         drop(self.cmd_tx);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -497,26 +533,20 @@ fn run_cluster_orchestrator<F>(
     mut manifest_uid: u64,
     mut manifest_tracker: Option<ManifestTracker>,
     mut filter: ResolvedStreamFilter,
-    mut checkpoints: HashMap<u16, VBucketCheckpoint>,
+    mut checkpoints: StreamCheckpoints,
     listener: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
 {
-    let use_tls = is_tls_enabled(config);
+    let use_tls = config.tls_enabled();
     let (event_tx, event_rx) = mpsc::sync_channel::<WorkerMessage>(CLUSTER_CHANNEL_CAPACITY);
     let mut workers_guard = WorkerCleanupGuard(HashMap::new());
     let mut vbucket_owner: HashMap<u16, String> = HashMap::new();
     let mut unassigned: HashSet<u16> = HashSet::new();
-    let mut last_emitted_cluster_rev = cluster_config.revision();
-    let mut last_emitted_manifest_uid = manifest_uid;
 
     // Initial partition assignment across all active KV nodes.
-    let target_vbs: Vec<u16> = checkpoints
-        .iter()
-        .filter(|(_, cp)| !cp.completed)
-        .map(|(&vb, _)| vb)
-        .collect();
+    let target_vbs = checkpoints.active_vbuckets();
     let (by_node, init_unassigned) =
         cluster_config.group_vbuckets_by_node(&target_vbs, use_tls, seed_host);
     unassigned.extend(init_unassigned);
@@ -549,18 +579,26 @@ where
         workers_guard.0.insert(node_addr, worker);
     }
     drop(reusable_seed_conn);
+    let mut last_retry = Instant::now();
 
     while !handle.is_stop_requested() {
-        let msg = if !unassigned.is_empty() || workers_guard.0.is_empty() {
-            match event_rx.recv_timeout(config.dcp.topology_retry_interval) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
+        if workers_guard.0.is_empty() && unassigned.is_empty() {
+            break;
+        }
+        let msg = if unassigned.is_empty() {
             match event_rx.recv() {
                 Ok(m) => Some(m),
                 Err(_) => break,
+            }
+        } else {
+            let remaining = config
+                .dcp
+                .topology_retry_interval
+                .saturating_sub(last_retry.elapsed());
+            match event_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         };
 
@@ -568,206 +606,164 @@ where
             break;
         }
 
-        if let Some(msg) = msg {
-            match msg {
-                WorkerMessage::Event { event } => {
-                    // Deduplicate cluster-wide / bucket-wide notifications across workers.
+        if let Some(WorkerMessage { source, payload }) = msg
+            && workers_guard
+                .0
+                .get(source.as_ref())
+                .is_some_and(|w| Arc::ptr_eq(&w.source, &source))
+        {
+            let node = source.as_ref();
+            match payload {
+                WorkerPayload::Event { event, delivery } => {
+                    // Consume a topology update and its notification atomically. The
+                    // update can retire the worker that supplied this very event.
+                    let mut topology_changed = false;
                     match &event {
                         DcpEvent::ClusterMapChanged(cm) => {
-                            let rev = (cm.rev_epoch, cm.rev);
-                            if rev <= last_emitted_cluster_rev && cm.config.is_some() {
-                                continue;
-                            }
-                            if rev > last_emitted_cluster_rev {
-                                last_emitted_cluster_rev = rev;
+                            if let Some(cfg) = &cm.config {
+                                if !cfg.is_newer_than(&cluster_config) || cfg.num_vbuckets() == 0 {
+                                    continue;
+                                }
+                                cluster_config = cfg.clone();
+                                topology_changed = true;
                             }
                         }
                         DcpEvent::ManifestChanged(mc) => {
-                            if mc.manifest_uid <= last_emitted_manifest_uid {
+                            if mc.manifest_uid < manifest_uid
+                                || manifest_tracker.as_ref().is_some_and(|mt| {
+                                    mt.manifest()
+                                        .uid_u64()
+                                        .is_some_and(|uid| uid >= mc.manifest_uid)
+                                })
+                            {
                                 continue;
                             }
-                            last_emitted_manifest_uid = mc.manifest_uid;
+                            manifest_uid = mc.manifest_uid;
+                            let tracker = ManifestTracker::from_manifest(mc.manifest.clone());
+                            if config.dcp.auto_handle_manifest_changes
+                                && let Some(new_filter) = tracker.resolve_filter(config)
+                                && new_filter != filter
+                            {
+                                filter = new_filter;
+                                for worker in workers_guard.0.values() {
+                                    let _ = worker.cmd_tx.send(NodeCommand::UpdateFilter(
+                                        filter.clone(),
+                                        manifest_uid,
+                                    ));
+                                }
+                            }
+                            manifest_tracker = Some(tracker);
+                        }
+                        _ if vbucket_owner.get(&event.vbucket()).map(String::as_str)
+                            != Some(node) =>
+                        {
+                            // Ignore late data and StreamEnd from a previous owner.
+                            continue;
                         }
                         _ => {}
                     }
-
-                    // Keep coordinator checkpoints in sync for seamless future migrations.
-                    let vb = event.vbucket();
-                    if let Some(cp) = checkpoints.get_mut(&vb) {
-                        match &event {
-                            DcpEvent::StreamOpened(so) => {
-                                cp.completed = false;
-                                cp.record_failover_log(&so.failover_log);
-                            }
-                            DcpEvent::SnapshotMarker(sm) => {
-                                cp.record_snapshot(sm.start_seqno, sm.end_seqno);
-                            }
-                            DcpEvent::StreamEnd(se)
-                                if matches!(
-                                    se.reason,
-                                    StreamEndReason::Ok | StreamEndReason::Closed
-                                ) =>
-                            {
-                                cp.completed = true;
-                            }
-                            _ => {
-                                if let Some(seqno) = event.seqno() {
-                                    cp.record_seqno(seqno);
+                    checkpoints.record(&event, delivery.reopening);
+                    let features = workers_guard.0[node].features;
+                    let mut dispatch = |target_vb: Option<u16>, cmd: NodeCommand| -> Result<()> {
+                        if let Some(vb) = target_vb {
+                            if let NodeCommand::OpenStream { offset, .. } = cmd {
+                                let owner = cluster_config
+                                    .active_node_for_vbucket(vb, use_tls, seed_host)
+                                    .ok_or_else(|| {
+                                        DcpError::Protocol(format!("no owner for vbucket {vb}"))
+                                    })?;
+                                if let Some(worker) = workers_guard.0.get_mut(&owner) {
+                                    worker.cmd_tx.send(cmd).map_err(|_| DcpError::Closed)?;
+                                    worker.owned_vbuckets.insert(vb);
+                                } else {
+                                    let mut initial = StreamCheckpoints::default();
+                                    initial.insert(vb, offset);
+                                    let worker = spawn_node_worker(
+                                        config,
+                                        handle,
+                                        &owner,
+                                        None,
+                                        &[vb],
+                                        &initial,
+                                        &filter,
+                                        manifest_uid,
+                                        Some(cluster_config.clone()),
+                                        manifest_tracker.clone(),
+                                        event_tx.clone(),
+                                    )?;
+                                    workers_guard.0.insert(owner.clone(), worker);
                                 }
-                            }
-                        }
-                    }
-
-                    let features = workers_guard
-                        .0
-                        .values()
-                        .next()
-                        .map_or_else(NegotiatedFeatures::empty, |w| w.features);
-
-                    let mut dispatch = |target_vb: Option<u16>,
-                                        cmd_msg: NodeCommand|
-                     -> Result<()> {
-                        if let Some(vb_id) = target_vb {
-                            if let NodeCommand::OpenStream { offset, .. } = &cmd_msg {
-                                checkpoints.insert(vb_id, VBucketCheckpoint::new(*offset));
-                            }
-                            if let Some(owner) = vbucket_owner.get(&vb_id)
-                                && let Some(worker) = workers_guard.0.get(owner)
-                            {
-                                worker.cmd_tx.send(cmd_msg).map_err(|_| DcpError::Closed)?;
+                                checkpoints.insert(vb, offset);
+                                vbucket_owner.insert(vb, owner);
+                                unassigned.remove(&vb);
                                 return Ok(());
                             }
-                            return Err(DcpError::Protocol(format!(
-                                "no active worker owning vbucket {vb_id}"
-                            )));
+                            let worker = vbucket_owner
+                                .get(&vb)
+                                .and_then(|owner| workers_guard.0.get(owner))
+                                .ok_or_else(|| {
+                                    DcpError::Protocol(format!(
+                                        "no active worker owning vbucket {vb}"
+                                    ))
+                                })?;
+                            return worker.cmd_tx.send(cmd).map_err(|_| DcpError::Closed);
                         }
-                        match cmd_msg {
-                            NodeCommand::RequestClusterConfig => {
-                                if let Some(worker) = workers_guard.0.values().next() {
-                                    let _ = worker.cmd_tx.send(NodeCommand::RequestClusterConfig);
-                                }
+                        if matches!(cmd, NodeCommand::FlushBufferAck) {
+                            for worker in workers_guard.0.values() {
+                                worker
+                                    .cmd_tx
+                                    .send(NodeCommand::FlushBufferAck)
+                                    .map_err(|_| DcpError::Closed)?;
                             }
-                            NodeCommand::RequestCollectionsManifest => {
-                                if let Some(worker) = workers_guard.0.values().next() {
-                                    let _ =
-                                        worker.cmd_tx.send(NodeCommand::RequestCollectionsManifest);
-                                }
-                            }
-                            NodeCommand::FlushBufferAck => {
-                                for worker in workers_guard.0.values() {
-                                    let _ = worker.cmd_tx.send(NodeCommand::FlushBufferAck);
-                                }
-                            }
-                            NodeCommand::AckSnapshot { opaque } => {
-                                for worker in workers_guard.0.values() {
-                                    let _ = worker.cmd_tx.send(NodeCommand::AckSnapshot { opaque });
-                                }
-                            }
-                            other => {
-                                if let Some(worker) = workers_guard.0.values().next() {
-                                    let _ = worker.cmd_tx.send(other);
-                                }
-                            }
+                            return Ok(());
                         }
-                        Ok(())
+                        // Opaques are scoped to one connection.
+                        workers_guard.0[node]
+                            .cmd_tx
+                            .send(cmd)
+                            .map_err(|_| DcpError::Closed)
                     };
 
                     let mut ctx = StreamContext::from_cluster(
+                        delivery,
+                        config.dcp.enable_stream_id,
                         features,
                         Some(&cluster_config),
                         manifest_tracker.as_ref(),
                         &mut dispatch,
                     );
                     listener(event, &mut ctx)?;
+                    if let Some(opaque) = delivery.auto_ack {
+                        ctx.ack_snapshot(opaque)?;
+                    }
                     if ctx.is_stop_requested() {
                         break;
                     }
+                    if topology_changed {
+                        reconcile_topology(
+                            config,
+                            handle,
+                            seed_host,
+                            use_tls,
+                            &cluster_config,
+                            &mut workers_guard.0,
+                            &mut vbucket_owner,
+                            &mut unassigned,
+                            &checkpoints,
+                            &filter,
+                            manifest_uid,
+                            manifest_tracker.as_ref(),
+                            &event_tx,
+                        );
+                    }
                 }
-                WorkerMessage::Topology { node, signal } => match signal {
-                    TopologySignal::ClusterConfigUpdated(new_cfg) => {
-                        if new_cfg.is_newer_than(&cluster_config) {
-                            cluster_config = new_cfg;
-                            reconcile_topology(
-                                config,
-                                handle,
-                                seed_host,
-                                use_tls,
-                                &cluster_config,
-                                &mut workers_guard.0,
-                                &mut vbucket_owner,
-                                &mut unassigned,
-                                &checkpoints,
-                                &filter,
-                                manifest_uid,
-                                manifest_tracker.as_ref(),
-                                &event_tx,
-                            );
-                        }
-                    }
-                    TopologySignal::ManifestUpdated {
-                        manifest_uid: new_uid,
-                        manifest,
-                    } => {
-                        manifest_uid = manifest_uid.max(new_uid);
-                        let tracker = manifest_tracker.get_or_insert_with(|| {
-                            ManifestTracker::from_manifest(manifest.clone())
-                        });
-                        tracker.update_manifest(manifest);
-                        if config.dcp.auto_handle_manifest_changes
-                            && let Some(new_filter) = tracker.resolve_filter(config)
-                            && new_filter != filter
-                        {
-                            filter = new_filter;
-                            for worker in workers_guard.0.values() {
-                                let _ = worker
-                                    .cmd_tx
-                                    .send(NodeCommand::UpdateFilter(filter.clone()));
-                            }
-                        }
-                    }
-                    TopologySignal::VBucketNeedsReroute {
-                        vbucket,
-                        checkpoint,
-                    } => {
-                        checkpoints.insert(vbucket, checkpoint);
-                        if let Some(new_owner) =
-                            cluster_config.active_node_for_vbucket(vbucket, use_tls, seed_host)
-                            && new_owner != node
-                        {
-                            if let Some(old_worker) = workers_guard.0.get_mut(&node) {
-                                old_worker.owned_vbuckets.remove(&vbucket);
-                            }
-                            ensure_worker_and_open_vbucket(
-                                config,
-                                handle,
-                                &new_owner,
-                                vbucket,
-                                checkpoint,
-                                &mut workers_guard.0,
-                                &mut vbucket_owner,
-                                &checkpoints,
-                                &filter,
-                                manifest_uid,
-                                &cluster_config,
-                                manifest_tracker.as_ref(),
-                                &event_tx,
-                            )?;
-                            unassigned.remove(&vbucket);
-                        } else {
-                            unassigned.insert(vbucket);
-                            if let Some(worker) = workers_guard.0.values().next() {
-                                let _ = worker.cmd_tx.send(NodeCommand::RequestClusterConfig);
-                            }
-                        }
-                    }
-                },
-                WorkerMessage::Disconnected { node, err } => {
-                    if let Some(worker) = workers_guard.0.remove(&node) {
+                WorkerPayload::Disconnected(err) => {
+                    if let Some(worker) = workers_guard.0.remove(node) {
                         let lost_vbs: Vec<u16> = worker
                             .owned_vbuckets
                             .iter()
                             .copied()
-                            .filter(|vb| checkpoints.get(vb).is_some_and(|cp| !cp.completed))
+                            .filter(|vb| checkpoints.active_offsets(*vb).next().is_some())
                             .collect();
                         worker.stop_and_join();
 
@@ -777,11 +773,11 @@ where
 
                         if let Some(e) = err {
                             if !config.dcp.auto_handle_topology_changes
-                                || matches!(
+                                || !matches!(
                                     e,
-                                    DcpError::Rollback { .. }
-                                        | DcpError::Authentication(_)
-                                        | DcpError::Listener(_)
+                                    DcpError::Io(_)
+                                        | DcpError::DeadConnection { .. }
+                                        | DcpError::Closed
                                 )
                             {
                                 return Err(e);
@@ -804,9 +800,14 @@ where
         // Periodically refresh ClusterConfig when any vBuckets are unassigned or awaiting failover.
         if !unassigned.is_empty()
             && !handle.is_stop_requested()
-            && let Some(refreshed) = fetch_fresh_cluster_config(config, &workers_guard.0)
+            && last_retry.elapsed() >= config.dcp.topology_retry_interval
         {
-            if refreshed.is_newer_than(&cluster_config) {
+            last_retry = Instant::now();
+            if let Some(worker) = workers_guard.0.values().next() {
+                let _ = worker.cmd_tx.send(NodeCommand::RequestClusterConfig);
+            } else if let Some(refreshed) = fetch_fresh_cluster_config(config, handle)
+                && refreshed.is_newer_than(&cluster_config)
+            {
                 cluster_config = refreshed;
             }
             reconcile_topology(
@@ -837,7 +838,7 @@ fn spawn_node_worker(
     node_addr: &str,
     reusable_conn: Option<Connection>,
     initial_vbs: &[u16],
-    checkpoints: &HashMap<u16, VBucketCheckpoint>,
+    checkpoints: &StreamCheckpoints,
     filter: &ResolvedStreamFilter,
     manifest_uid: u64,
     cluster_config: Option<ClusterConfig>,
@@ -848,11 +849,14 @@ fn spawn_node_worker(
         c
     } else {
         let mut c = Connection::connect_host(node_addr, config)?;
+        if !handle.register_shutdown(&c.shutdown_handle()) {
+            return Err(DcpError::Closed);
+        }
         c.authenticate_and_select_bucket(config)?;
         c
     };
     let shutdown = conn.shutdown_handle();
-    if !handle.register_shutdown(shutdown.clone()) {
+    if handle.is_stop_requested() {
         return Err(DcpError::Closed);
     }
     conn.open_dcp_connection(config)?;
@@ -861,31 +865,32 @@ fn spawn_node_worker(
     let (cmd_tx, cmd_rx) = mpsc::channel::<NodeCommand>();
     let owned_vbuckets: HashSet<u16> = initial_vbs.iter().copied().collect();
     let worker_vbs = initial_vbs.to_vec();
-    let worker_checkpoints: HashMap<u16, VBucketCheckpoint> = initial_vbs
-        .iter()
-        .filter_map(|vb| checkpoints.get(vb).map(|cp| (*vb, *cp)))
-        .collect();
+    let worker_checkpoints = checkpoints.for_node(initial_vbs);
     let worker_cfg = config.clone();
     let worker_filter = filter.clone();
-    let worker_node = node_addr.to_owned();
+    let source: Arc<str> = Arc::from(node_addr);
+    let worker_node = source.clone();
+    let worker_shutdown = shutdown.clone();
 
     let thread = thread::Builder::new()
         .name(format!("dcp-node-{node_addr}"))
         .spawn(move || {
-            let mut on_event = |event: DcpEvent, ctx: &mut StreamContext<'_>| -> Result<()> {
-                if event_tx.send(WorkerMessage::Event { event }).is_err() {
-                    ctx.stop();
-                }
-                Ok(())
+            let send = |payload| {
+                send_to_coordinator(
+                    &event_tx,
+                    &worker_shutdown,
+                    WorkerMessage {
+                        source: worker_node.clone(),
+                        payload,
+                    },
+                )
             };
-            let mut on_topology = |signal: TopologySignal| -> Result<bool> {
-                let _ = event_tx.send(WorkerMessage::Topology {
-                    node: worker_node.clone(),
-                    signal,
-                });
-                Ok(false)
+            let mut on_event = |event: DcpEvent, ctx: &mut StreamContext<'_>| {
+                send(WorkerPayload::Event {
+                    event,
+                    delivery: ctx.delivery,
+                })
             };
-
             let res = conn.run_stream_loop(
                 &worker_cfg,
                 &worker_vbs,
@@ -896,64 +901,19 @@ fn spawn_node_worker(
                 manifest_tracker,
                 Some(&cmd_rx),
                 &mut on_event,
-                &mut on_topology,
             );
-            let _ = event_tx.send(WorkerMessage::Disconnected {
-                node: worker_node,
-                err: res.err(),
-            });
+            let _ = send(WorkerPayload::Disconnected(res.err()));
         })
         .map_err(DcpError::Io)?;
 
     Ok(NodeWorker {
+        source,
         cmd_tx,
         shutdown,
         features,
         owned_vbuckets,
         thread: Some(thread),
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ensure_worker_and_open_vbucket(
-    config: &Config,
-    handle: &DcpHandle,
-    owner_addr: &str,
-    vbucket: u16,
-    checkpoint: VBucketCheckpoint,
-    workers: &mut HashMap<String, NodeWorker>,
-    vbucket_owner: &mut HashMap<u16, String>,
-    checkpoints: &HashMap<u16, VBucketCheckpoint>,
-    filter: &ResolvedStreamFilter,
-    manifest_uid: u64,
-    cluster_config: &ClusterConfig,
-    manifest_tracker: Option<&ManifestTracker>,
-    event_tx: &SyncSender<WorkerMessage>,
-) -> Result<()> {
-    if let Some(worker) = workers.get_mut(owner_addr) {
-        let _ = worker.cmd_tx.send(NodeCommand::OpenStream {
-            vbucket,
-            offset: checkpoint.resume_offset(),
-        });
-        worker.owned_vbuckets.insert(vbucket);
-    } else {
-        let worker = spawn_node_worker(
-            config,
-            handle,
-            owner_addr,
-            None,
-            &[vbucket],
-            checkpoints,
-            filter,
-            manifest_uid,
-            Some(cluster_config.clone()),
-            manifest_tracker.cloned(),
-            event_tx.clone(),
-        )?;
-        workers.insert(owner_addr.to_owned(), worker);
-    }
-    vbucket_owner.insert(vbucket, owner_addr.to_owned());
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -966,22 +926,37 @@ fn reconcile_topology(
     workers: &mut HashMap<String, NodeWorker>,
     vbucket_owner: &mut HashMap<u16, String>,
     unassigned: &mut HashSet<u16>,
-    checkpoints: &HashMap<u16, VBucketCheckpoint>,
+    checkpoints: &StreamCheckpoints,
     filter: &ResolvedStreamFilter,
     manifest_uid: u64,
     manifest_tracker: Option<&ManifestTracker>,
     event_tx: &SyncSender<WorkerMessage>,
 ) {
-    let active_vbs: Vec<u16> = checkpoints
-        .iter()
-        .filter(|(_, cp)| !cp.completed)
-        .map(|(&vb, _)| vb)
-        .collect();
+    let active_vbs = checkpoints.active_vbuckets();
     let (desired_by_node, still_unassigned) =
         cluster_config.group_vbuckets_by_node(&active_vbs, use_tls, seed_host);
 
+    // A transient -1 assignment also relinquishes the old stream. Otherwise
+    // a later assignment back to that node looks like an already-open stream.
+    let release =
+        |vb: u16, owners: &mut HashMap<u16, String>, workers: &mut HashMap<String, NodeWorker>| {
+            if let Some(old_owner) = owners.remove(&vb)
+                && let Some(old_worker) = workers.get_mut(&old_owner)
+            {
+                for offset in checkpoints.active_offsets(vb) {
+                    let _ = old_worker.cmd_tx.send(NodeCommand::CloseStream {
+                        vbucket: vb,
+                        stream_id: offset.stream_id,
+                    });
+                }
+                old_worker.owned_vbuckets.remove(&vb);
+            }
+        };
     unassigned.clear();
-    unassigned.extend(still_unassigned);
+    for vb in still_unassigned {
+        release(vb, vbucket_owner, workers);
+        unassigned.insert(vb);
+    }
 
     for (new_owner, vbs) in &desired_by_node {
         let mut to_open = Vec::new();
@@ -992,16 +967,7 @@ fn reconcile_topology(
             if currently_here {
                 continue;
             }
-            if let Some(old_owner) = vbucket_owner.remove(&vb)
-                && let Some(old_worker) = workers.get_mut(&old_owner)
-            {
-                let sid = checkpoints.get(&vb).and_then(|cp| cp.offset.stream_id);
-                let _ = old_worker.cmd_tx.send(NodeCommand::CloseStream {
-                    vbucket: vb,
-                    stream_id: sid,
-                });
-                old_worker.owned_vbuckets.remove(&vb);
-            }
+            release(vb, vbucket_owner, workers);
             to_open.push(vb);
         }
 
@@ -1011,14 +977,12 @@ fn reconcile_topology(
 
         if let Some(worker) = workers.get_mut(new_owner) {
             for &vb in &to_open {
-                let offset = checkpoints.get(&vb).map_or_else(
-                    StreamOffset::from_beginning,
-                    VBucketCheckpoint::resume_offset,
-                );
-                let _ = worker.cmd_tx.send(NodeCommand::OpenStream {
-                    vbucket: vb,
-                    offset,
-                });
+                for offset in checkpoints.active_offsets(vb) {
+                    let _ = worker.cmd_tx.send(NodeCommand::OpenStream {
+                        vbucket: vb,
+                        offset,
+                    });
+                }
                 worker.owned_vbuckets.insert(vb);
                 vbucket_owner.insert(vb, new_owner.clone());
             }
@@ -1063,18 +1027,13 @@ fn reconcile_topology(
     }
 }
 
-fn fetch_fresh_cluster_config(
-    config: &Config,
-    workers: &HashMap<String, NodeWorker>,
-) -> Option<ClusterConfig> {
-    let mut candidates: Vec<String> = workers.keys().cloned().collect();
+fn fetch_fresh_cluster_config(config: &Config, handle: &DcpHandle) -> Option<ClusterConfig> {
     for host in &config.hosts {
-        if !candidates.contains(host) {
-            candidates.push(host.clone());
+        if handle.is_stop_requested() {
+            break;
         }
-    }
-    for host in candidates {
-        if let Ok(mut conn) = Connection::connect_host(&host, config)
+        if let Ok(mut conn) = Connection::connect_host(host, config)
+            && handle.register_shutdown(&conn.shutdown_handle())
             && conn.authenticate_and_select_bucket(config).is_ok()
             && let Ok(cc) = conn.get_cluster_config()
         {
@@ -1107,10 +1066,45 @@ impl Drop for RunGuard<'_> {
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.running = false;
+            guard.running = None;
+            guard.stop_requested = false;
             guard.shutdowns.clear();
         }
         self.started.store(false, Ordering::Release);
         cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::Transport;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn stopping_a_worker_interrupts_a_full_event_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let transport = Transport::from_tcp_stream(tcp, 128).unwrap();
+        let shutdown = transport.shutdown_handle();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let msg = || WorkerMessage {
+            source: Arc::from("test"),
+            payload: WorkerPayload::Disconnected(None),
+        };
+        tx.try_send(msg()).unwrap();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            done.send(send_to_coordinator(&tx, &shutdown, msg()))
+                .unwrap();
+        });
+        transport.shutdown_handle().shutdown();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(2)),
+            Ok(Err(DcpError::Closed))
+        ));
+        drop(rx);
+        worker.join().unwrap();
     }
 }

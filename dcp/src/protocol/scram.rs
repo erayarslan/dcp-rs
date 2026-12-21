@@ -96,13 +96,20 @@ pub fn generate_nonce() -> Result<String> {
 }
 
 /// RFC 5802 SCRAM client state machine supporting SHA-512, SHA-256, and SHA-1.
-#[derive(Debug)]
 pub struct ScramClient {
     mechanism: SelectedMechanism,
     password: String,
     client_nonce: String,
     client_first_bare: String,
     expected_server_sig: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ScramClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScramClient")
+            .field("mechanism", &self.mechanism)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScramClient {
@@ -327,6 +334,14 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; 20]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_credentials() {
+        let client = ScramClient::new(SelectedMechanism::ScramSha256, "alice", "private").unwrap();
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("private"));
+        assert!(!debug.contains("alice"));
+    }
 
     #[test]
     fn mechanism_selection_prefers_strongest() {

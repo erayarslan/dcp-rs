@@ -2,8 +2,8 @@ use crate::config::Config;
 use crate::error::{DcpError, Result};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "tls")]
@@ -16,19 +16,43 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 /// Thread-safe handle capable of interrupting a blocked synchronous transport read immediately.
 #[derive(Debug, Clone)]
 pub struct ShutdownHandle {
-    tcp: Arc<TcpStream>,
-    closed: Arc<AtomicBool>,
+    inner: Arc<ShutdownState>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ShutdownState {
+    tcp: TcpStream,
+    closed: AtomicBool,
 }
 
 impl ShutdownHandle {
+    fn new(tcp: &TcpStream) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(ShutdownState {
+                tcp: tcp.try_clone()?,
+                closed: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<ShutdownState> {
+        Arc::downgrade(&self.inner)
+    }
+
     pub fn shutdown(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.tcp.shutdown(Shutdown::Both);
-        }
+        self.inner.shutdown();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.inner.closed.load(Ordering::Acquire)
+    }
+}
+
+impl ShutdownState {
+    pub(crate) fn shutdown(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.tcp.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -105,23 +129,9 @@ impl Transport {
             if host.is_empty() {
                 continue;
             }
-            match connect_tcp(host, config.connect_timeout) {
-                Ok(tcp) => {
-                    let _ = tcp.set_nodelay(true);
-                    let shutdown_tcp = tcp.try_clone()?;
-                    let shutdown = ShutdownHandle {
-                        tcp: Arc::new(shutdown_tcp),
-                        closed: Arc::new(AtomicBool::new(false)),
-                    };
-
-                    let stream = wrap_stream(tcp, host, config)?;
-                    let reader = BufReader::with_capacity(config.read_buffer_size, stream);
-                    return Ok(Self {
-                        reader,
-                        shutdown,
-                        connected_host: host.to_owned(),
-                    });
-                }
+            let endpoint = normalize_endpoint(host, config.tls_enabled());
+            match Self::connect_host(&endpoint, config) {
+                Ok(transport) => return Ok(transport),
                 Err(err) => {
                     log::warn!("failed to connect to host {host}: {err}");
                     last_err = Some(err);
@@ -134,14 +144,26 @@ impl Transport {
         }))
     }
 
+    fn connect_host(host: &str, config: &Config) -> Result<Self> {
+        let tcp = connect_tcp(host, config.connect_timeout)?;
+        let _ = tcp.set_nodelay(true);
+        // Bound TLS and command handshakes as well as the TCP connect.
+        // The streaming loop installs its own idle/poll timeout.
+        tcp.set_read_timeout(Some(config.connect_timeout))?;
+        tcp.set_write_timeout(Some(config.connect_timeout))?;
+        let shutdown = ShutdownHandle::new(&tcp)?;
+        let stream = wrap_stream(tcp, host, config)?;
+        Ok(Self {
+            reader: BufReader::with_capacity(config.read_buffer_size, stream),
+            shutdown,
+            connected_host: host.to_owned(),
+        })
+    }
+
     /// Wraps any existing `TcpStream` (useful in unit tests with loopback listeners).
     pub fn from_tcp_stream(tcp: TcpStream, read_buffer_size: usize) -> Result<Self> {
         let _ = tcp.set_nodelay(true);
-        let shutdown_tcp = tcp.try_clone()?;
-        let shutdown = ShutdownHandle {
-            tcp: Arc::new(shutdown_tcp),
-            closed: Arc::new(AtomicBool::new(false)),
-        };
+        let shutdown = ShutdownHandle::new(&tcp)?;
         let connected_host = tcp
             .peer_addr()
             .map_or_else(|_| "unknown".to_owned(), |a| a.to_string());
@@ -186,26 +208,26 @@ impl Read for Transport {
     }
 }
 
-fn connect_tcp(host: &str, timeout: Duration) -> Result<TcpStream> {
-    let normalized = if host.contains(':') {
-        host.to_owned()
+fn normalize_endpoint(host: &str, tls: bool) -> String {
+    let port = if tls { 11207 } else { 11210 };
+    if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
+        format!("[{addr}]:{port}")
+    } else if !host.contains(':') || host.ends_with(']') {
+        format!("{host}:{port}")
     } else {
-        format!("{host}:11210")
-    };
+        host.to_owned()
+    }
+}
 
-    let addrs: Vec<SocketAddr> = normalized
+fn connect_tcp(host: &str, timeout: Duration) -> Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = host
         .to_socket_addrs()
-        .map_err(|e| {
-            DcpError::Io(io::Error::new(
-                e.kind(),
-                format!("resolve {normalized}: {e}"),
-            ))
-        })?
+        .map_err(|e| DcpError::Io(io::Error::new(e.kind(), format!("resolve {host}: {e}"))))?
         .collect();
 
     if addrs.is_empty() {
         return Err(DcpError::Config(format!(
-            "host {normalized} resolved to no socket addresses"
+            "host {host} resolved to no socket addresses"
         )));
     }
 
@@ -220,7 +242,7 @@ fn connect_tcp(host: &str, timeout: Duration) -> Result<TcpStream> {
     Err(DcpError::Io(last_err.unwrap_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotConnected,
-            format!("failed connecting to {normalized}"),
+            format!("failed connecting to {host}"),
         )
     })))
 }
@@ -241,7 +263,7 @@ fn wrap_stream(tcp: TcpStream, host: &str, config: &Config) -> Result<StreamKind
     let hostname = tls
         .server_name
         .as_deref()
-        .unwrap_or_else(|| extract_hostname(host));
+        .unwrap_or_else(|| crate::cluster::extract_host_part(host));
     let server_name = ServerName::try_from(hostname.to_owned())
         .map_err(|e| DcpError::Tls(format!("invalid TLS server name {hostname:?}: {e}")))?;
 
@@ -254,16 +276,6 @@ fn wrap_stream(tcp: TcpStream, host: &str, config: &Config) -> Result<StreamKind
         .map_err(|e| DcpError::Tls(format!("TLS handshake failed: {e}")))?;
 
     Ok(StreamKind::Tls(Box::new(tls_stream)))
-}
-
-#[cfg(feature = "tls")]
-fn extract_hostname(host: &str) -> &str {
-    if let Some(stripped) = host.strip_prefix('[')
-        && let Some(end) = stripped.find(']')
-    {
-        return &stripped[..end];
-    }
-    host.split(':').next().unwrap_or(host)
 }
 
 #[cfg(feature = "tls")]
@@ -366,5 +378,19 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
         rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_endpoints_use_the_transport_default_port() {
+        assert_eq!(normalize_endpoint("db", false), "db:11210");
+        assert_eq!(normalize_endpoint("db", true), "db:11207");
+        assert_eq!(normalize_endpoint("::1", false), "[::1]:11210");
+        assert_eq!(normalize_endpoint("[::1]", true), "[::1]:11207");
+        assert_eq!(normalize_endpoint("[::1]:32000", true), "[::1]:32000");
     }
 }

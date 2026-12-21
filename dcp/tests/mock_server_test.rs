@@ -1114,7 +1114,8 @@ fn multi_node_cluster_routing_and_live_rebalance() {
         snap.vbucket = 1;
         snap.extras.extend_from_slice(&1u64.to_be_bytes());
         snap.extras.extend_from_slice(&2u64.to_be_bytes());
-        snap.extras.extend_from_slice(&1u32.to_be_bytes());
+        snap.extras
+            .extend_from_slice(&(SnapshotFlags::MEMORY | SnapshotFlags::ACK).to_be_bytes());
         write_pkt(&mut stream, &snap, features);
 
         for (vb, seq) in [(0u16, 1u64), (1, 1), (1, 2)] {
@@ -1127,6 +1128,15 @@ fn multi_node_cluster_routing_and_live_rebalance() {
             write_pkt(&mut stream, &m, features);
         }
 
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let ack = read_pkt(&mut stream, features);
+        assert_eq!(
+            (ack.command, ack.opaque),
+            (cmd::DCP_SNAPSHOT_MARKER, vb1_opaque)
+        );
+
         // Push duplex ClustermapChangeNotification (magic 0x82, opcode 0x01) moving vb 1 -> node B!
         let mut push = Packet {
             magic: Magic::ServerRequest,
@@ -1138,6 +1148,14 @@ fn multi_node_cluster_routing_and_live_rebalance() {
         push.extras.extend_from_slice(&1i64.to_be_bytes());
         push.extras.extend_from_slice(&2i64.to_be_bytes());
         write_pkt(&mut stream, &push, features);
+
+        // This packet was already queued on A when the vBucket moved.
+        let mut late = Packet::request(cmd::DCP_MUTATION, vb1_opaque);
+        late.vbucket = 1;
+        late.key = b"stale".to_vec();
+        late.extras = vec![0; 31];
+        late.extras[..8].copy_from_slice(&3u64.to_be_bytes());
+        write_pkt(&mut stream, &late, features);
 
         // Expect client to send DCP_CLOSE_STREAM for vb 1 on node A!
         let mut scratch = Vec::new();
@@ -1212,6 +1230,11 @@ fn multi_node_cluster_routing_and_live_rebalance() {
         // Wait for migrated vb 1 DCP_STREAM_REQUEST from coordinator and verify exact checkpoint seqno!
         let mut scratch = Vec::new();
         while let Ok(pkt) = Packet::read_from(&mut stream, features, &mut scratch) {
+            assert_ne!(
+                pkt.command,
+                cmd::DCP_SNAPSHOT_MARKER,
+                "node B received node A's ACK"
+            );
             if pkt.command == cmd::DCP_STREAM_REQUEST && pkt.vbucket == 1 {
                 let start_seqno = u64::from_be_bytes(pkt.extras[8..16].try_into().unwrap());
                 let vb_uuid = u64::from_be_bytes(pkt.extras[24..32].try_into().unwrap());
@@ -1244,20 +1267,27 @@ fn multi_node_cluster_routing_and_live_rebalance() {
     let cfg = Config::builder([addr_a.to_string()], "u", "p", "shop")
         .auth_mechanism(AuthMechanism::Plain)
         .all_collections()
+        .auto_ack_snapshots(false)
         .build()
         .unwrap();
 
     let dcp = Dcp::new(cfg).unwrap();
     let mut keys = Vec::new();
     let mut saw_cluster_map_v2 = false;
+    let mut marker = None;
 
     dcp.run_with_control(|event, ctx| {
         match event {
             DcpEvent::ClusterMapChanged(cm) if cm.rev == 2 => {
                 saw_cluster_map_v2 = true;
             }
+            DcpEvent::SnapshotMarker(_) => marker = ctx.snapshot_opaque(),
             DcpEvent::Mutation(m) => {
                 let k = m.key_str().unwrap().to_owned();
+                assert_ne!(k, "stale");
+                if k == "a-vb1-s2" {
+                    ctx.ack_snapshot(marker.take().unwrap())?;
+                }
                 keys.push(k.clone());
                 if k == "b-vb1-s3" {
                     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1736,7 +1766,7 @@ fn wildcard_filter_resolves_manifest_and_expands_on_live_manifest_change() {
                     // Send both StreamEnd(Closed) for old opaque and DCP_CLOSE_STREAM response.
                     let mut end = Packet::request(cmd::DCP_STREAM_END, sr1_opaque);
                     end.vbucket = 0;
-                    end.extras = 4u32.to_be_bytes().to_vec(); // Closed
+                    end.extras = 1u32.to_be_bytes().to_vec(); // Closed
                     write_pkt(&mut stream, &end, features);
                     write_pkt(
                         &mut stream,
@@ -1968,7 +1998,7 @@ fn wildcard_periodic_manifest_refresh_discovers_new_collection_without_server_pu
                 cmd::DCP_CLOSE_STREAM => {
                     let mut end = Packet::request(cmd::DCP_STREAM_END, sr1_opaque);
                     end.vbucket = 0;
-                    end.extras = 4u32.to_be_bytes().to_vec();
+                    end.extras = 1u32.to_be_bytes().to_vec();
                     write_pkt(&mut stream, &end, features);
                     write_pkt(
                         &mut stream,
@@ -2024,5 +2054,227 @@ fn wildcard_periodic_manifest_refresh_discovers_new_collection_without_server_pu
     .unwrap();
 
     assert!(saw_orders_2);
+    server.join().unwrap();
+}
+
+fn accept_stream(stream: &mut TcpStream, features: NegotiatedFeatures) -> Packet {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    loop {
+        let req = read_pkt(stream, features);
+        match req.command {
+            cmd::DCP_OPEN_CONNECTION | cmd::DCP_CONTROL => {
+                write_pkt(
+                    stream,
+                    &Packet::response(req.command, req.opaque, Status::Success),
+                    features,
+                );
+            }
+            cmd::DCP_STREAM_REQUEST => return req,
+            other => panic!("unexpected request {other:#x}"),
+        }
+    }
+}
+
+fn reply_success(stream: &mut TcpStream, req: &Packet, features: NegotiatedFeatures) {
+    write_pkt(
+        stream,
+        &Packet::response(req.command, req.opaque, Status::Success),
+        features,
+    );
+}
+
+#[test]
+fn same_owner_refresh_resumes_after_missing_map_and_state_change() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let features = plain_handshake_server(&mut stream, &[]);
+        let req = accept_stream(&mut stream, features);
+        write_pkt(
+            &mut stream,
+            &Packet::response(req.command, req.opaque, Status::NotMyVBucket),
+            features,
+        );
+        for expected_start in [0, 7] {
+            let req = read_pkt(&mut stream, features);
+            assert_eq!(req.command, cmd::GET_CLUSTER_CONFIG);
+            let mut response = Packet::response(req.command, req.opaque, Status::Success);
+            response.value = br#"{"rev":1,"vBucketServerMap":{"vBucketMap":[[0]]}}"#.to_vec();
+            write_pkt(&mut stream, &response, features);
+            let req = read_pkt(&mut stream, features);
+            assert_eq!(req.command, cmd::DCP_STREAM_REQUEST);
+            assert_eq!(
+                u64::from_be_bytes(req.extras[8..16].try_into().unwrap()),
+                expected_start
+            );
+            reply_success(&mut stream, &req, features);
+            if expected_start == 0 {
+                let mut advanced = Packet::request(cmd::DCP_SEQNO_ADVANCED, req.opaque);
+                advanced.extras = 7u64.to_be_bytes().to_vec();
+                write_pkt(&mut stream, &advanced, features);
+                let mut end = Packet::request(cmd::DCP_STREAM_END, req.opaque);
+                end.extras = 2u32.to_be_bytes().to_vec();
+                write_pkt(&mut stream, &end, features);
+            }
+        }
+    });
+    let config = Config::builder([addr.to_string()], "u", "p", "b")
+        .vbuckets([0])
+        .build()
+        .unwrap();
+    let mut count = 0;
+    Dcp::new(config)
+        .unwrap()
+        .run_with_control(|event, ctx| {
+            if matches!(event, DcpEvent::StreamOpened(_)) {
+                count += 1;
+                if count == 2 {
+                    ctx.stop();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 2);
+    server.join().unwrap();
+}
+
+#[test]
+fn single_item_snapshot_is_acknowledged_after_its_item() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let features = plain_handshake_server(&mut stream, &[]);
+        let req = accept_stream(&mut stream, features);
+        reply_success(&mut stream, &req, features);
+        let mut marker = Packet::request(cmd::DCP_SNAPSHOT_MARKER, 42);
+        marker.extras.extend_from_slice(&5u64.to_be_bytes());
+        marker.extras.extend_from_slice(&5u64.to_be_bytes());
+        marker
+            .extras
+            .extend_from_slice(&SnapshotFlags::ACK.to_be_bytes());
+        write_pkt(&mut stream, &marker, features);
+        write_pkt(&mut stream, &Packet::request(cmd::DCP_NOOP, 1), features);
+        assert_eq!(read_pkt(&mut stream, features).command, cmd::DCP_NOOP);
+        let mut advanced = Packet::request(cmd::DCP_SEQNO_ADVANCED, req.opaque);
+        advanced.extras = 5u64.to_be_bytes().to_vec();
+        write_pkt(&mut stream, &advanced, features);
+        let ack = read_pkt(&mut stream, features);
+        assert_eq!(ack.command, cmd::DCP_SNAPSHOT_MARKER);
+        assert_eq!(ack.opaque, 42);
+    });
+    let config = Config::builder([addr.to_string()], "u", "p", "b")
+        .vbuckets([0])
+        .build()
+        .unwrap();
+    Dcp::new(config)
+        .unwrap()
+        .run_with_control(|event, ctx| {
+            if matches!(event, DcpEvent::SnapshotMarker(_)) {
+                assert_eq!(ctx.snapshot_opaque(), Some(42));
+            }
+            if event.seqno() == Some(5) {
+                ctx.stop();
+            }
+            Ok(())
+        })
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn callback_can_stop_and_wait_and_client_can_restart() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let features = plain_handshake_server(&mut stream, &[]);
+            let req = accept_stream(&mut stream, features);
+            reply_success(&mut stream, &req, features);
+        }
+    });
+    let config = Config::builder([addr.to_string()], "u", "p", "b")
+        .vbuckets([0])
+        .build()
+        .unwrap();
+    let dcp = Dcp::new(config).unwrap();
+    let handle = dcp.handle();
+    let mut opens = 0;
+    for _ in 0..2 {
+        dcp.run(|event| {
+            if matches!(event, DcpEvent::StreamOpened(_)) {
+                opens += 1;
+                handle.stop_and_wait();
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(opens, 2);
+    server.join().unwrap();
+}
+
+#[test]
+fn transient_stream_end_resumes_only_the_affected_stream_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let features = plain_handshake_server(
+            &mut stream,
+            &[HelloFeature::Collections, HelloFeature::AltRequests],
+        );
+        let first = accept_stream(&mut stream, features);
+        reply_success(&mut stream, &first, features);
+        let second = read_pkt(&mut stream, features);
+        assert_eq!(second.command, cmd::DCP_STREAM_REQUEST);
+        reply_success(&mut stream, &second, features);
+        for (opaque, sid, seq) in [(first.opaque, 1, 7u64), (second.opaque, 2, 99)] {
+            let mut advance = Packet::request(cmd::DCP_SEQNO_ADVANCED, opaque);
+            advance.frames.stream_id = Some(sid);
+            advance.extras = seq.to_be_bytes().to_vec();
+            write_pkt(&mut stream, &advance, features);
+        }
+        let mut end = Packet::request(cmd::DCP_STREAM_END, first.opaque);
+        end.frames.stream_id = Some(1);
+        end.extras = 4u32.to_be_bytes().to_vec(); // TooSlow
+        write_pkt(&mut stream, &end, features);
+        let reopened = read_pkt(&mut stream, features);
+        assert_eq!(reopened.command, cmd::DCP_STREAM_REQUEST);
+        assert_eq!(reopened.value, br#"{"sid":1}"#);
+        assert_eq!(
+            u64::from_be_bytes(reopened.extras[8..16].try_into().unwrap()),
+            7
+        );
+        reply_success(&mut stream, &reopened, features);
+    });
+    let config = Config::builder([addr.to_string()], "u", "p", "b")
+        .all_collections()
+        .vbuckets([0])
+        .enable_stream_id(true)
+        .stream_offset(0, StreamOffset::from_beginning().with_stream_id(1))
+        .build()
+        .unwrap();
+    let mut opened = Vec::new();
+    Dcp::new(config)
+        .unwrap()
+        .run_with_control(|event, ctx| {
+            if let DcpEvent::StreamOpened(so) = event {
+                opened.push(so.stream_id.unwrap());
+                match opened.len() {
+                    1 => ctx.open_stream(0, StreamOffset::from_beginning().with_stream_id(2))?,
+                    3 => ctx.stop(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(opened, [1, 2, 1]);
     server.join().unwrap();
 }

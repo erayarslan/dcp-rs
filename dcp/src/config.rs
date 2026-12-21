@@ -131,6 +131,20 @@ impl Default for StreamOffset {
 }
 
 impl StreamOffset {
+    pub(crate) fn validate(&self, vb: u16, enable_stream_id: bool) -> Result<()> {
+        if self.stream_id == Some(0) || self.stream_id.is_some() != enable_stream_id {
+            return Err(DcpError::Config(format!(
+                "stream_offset for vbucket {vb} requires a nonzero stream_id exactly when enable_stream_id is true"
+            )));
+        }
+        if self.start_seqno > self.end_seqno {
+            return Err(DcpError::Config(format!(
+                "start_seqno exceeds end_seqno for vbucket {vb}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Stream from sequence 0 indefinitely (`end_seqno = u64::MAX`).
     pub const fn from_beginning() -> Self {
         Self {
@@ -425,7 +439,10 @@ impl DcpConfig {
         match self.dead_connection_timeout {
             Some(d) if d.is_zero() => None,
             Some(d) => Some(d),
-            None if !self.noop_interval.is_zero() => self.noop_interval.checked_mul(2),
+            None if !self.noop_interval.is_zero() => {
+                // The server control is expressed in whole seconds with a minimum of one.
+                Duration::from_secs(self.noop_interval.as_secs().max(1)).checked_mul(2)
+            }
             None => None,
         }
     }
@@ -445,6 +462,8 @@ pub struct Config {
     pub scope_only: bool,
     pub dcp: DcpConfig,
     pub auth_mechanism: AuthMechanism,
+    /// Timeout for each TCP connect, handshake or command read, and socket write.
+    /// Streaming reads use the DCP idle timeout and polling intervals.
     pub connect_timeout: Duration,
     pub read_buffer_size: usize,
     /// Specific vBuckets to stream. When `None`, discovers and streams all vBuckets for the bucket.
@@ -478,6 +497,18 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
+    pub(crate) fn tls_enabled(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls.as_ref().is_some_and(|t| t.enabled)
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     /// Creates a fluent [`ConfigBuilder`] with sensible defaults.
     pub fn builder(
         hosts: impl IntoIterator<Item = impl Into<String>>,
@@ -535,6 +566,29 @@ impl Config {
                 .any(|c| crate::cluster::is_wildcard_pattern(c))
     }
 
+    fn validate_streams(&self) -> Result<()> {
+        if let Some(vbs) = &self.vbuckets {
+            let unique: std::collections::HashSet<_> = vbs.iter().collect();
+            if vbs.is_empty() || unique.len() != vbs.len() {
+                return Err(DcpError::Config(
+                    "vbuckets must be nonempty and unique".to_owned(),
+                ));
+            }
+            if self.dcp.enable_stream_id
+                && vbs.iter().any(|vb| !self.stream_offsets.contains_key(vb))
+            {
+                return Err(DcpError::Config(
+                    "each selected vbucket needs a stream_id when enable_stream_id is true"
+                        .to_owned(),
+                ));
+            }
+        }
+        for (&vb, offset) in &self.stream_offsets {
+            offset.validate(vb, self.dcp.enable_stream_id)?;
+        }
+        Ok(())
+    }
+
     /// Validates configuration invariants before establishing a network connection.
     pub fn validate(&self) -> Result<()> {
         if self.hosts.is_empty() || self.hosts.iter().all(|h| h.trim().is_empty()) {
@@ -567,6 +621,11 @@ impl Config {
         if self.read_buffer_size == 0 {
             return Err(DcpError::Config(
                 "read_buffer_size must be greater than 0".to_owned(),
+            ));
+        }
+        if self.connect_timeout.is_zero() || self.dcp.topology_retry_interval.is_zero() {
+            return Err(DcpError::Config(
+                "connect_timeout and topology_retry_interval must be positive".to_owned(),
             ));
         }
         if self.scope_only && !self.collection_names.is_empty() {
@@ -610,20 +669,7 @@ impl Config {
                 "dcp.consumer_name must not be empty when set".to_owned(),
             ));
         }
-        for (&vb, offset) in &self.stream_offsets {
-            if let Some(sid) = offset.stream_id {
-                if sid == 0 {
-                    return Err(DcpError::Config(format!(
-                        "stream_offset for vbucket {vb} has stream_id 0 (must be 1..=65535)"
-                    )));
-                }
-                if !self.dcp.enable_stream_id {
-                    return Err(DcpError::Config(format!(
-                        "stream_offset for vbucket {vb} specifies stream_id {sid} without enable_stream_id(true)"
-                    )));
-                }
-            }
-        }
+        self.validate_streams()?;
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls
             && tls.enabled
@@ -1009,6 +1055,38 @@ mod tests {
                 .stream_offset(0, StreamOffset::from_beginning().with_stream_id(1))
                 .build()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_streams_and_invalid_timeouts() {
+        let config = || Config::builder(["db"], "u", "p", "b");
+        assert!(config().vbuckets([]).build().is_err());
+        assert!(config().vbuckets([1, 1]).build().is_err());
+        assert!(
+            config()
+                .vbuckets([1])
+                .enable_stream_id(true)
+                .build()
+                .is_err()
+        );
+        assert!(config().connect_timeout(Duration::ZERO).build().is_err());
+        assert!(
+            config()
+                .topology_retry_interval(Duration::ZERO)
+                .build()
+                .is_err()
+        );
+        let mut offset = StreamOffset::up_to(10);
+        offset.start_seqno = 11;
+        assert!(config().stream_offset(0, offset).build().is_err());
+        let cfg = config()
+            .noop_interval(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        assert_eq!(
+            cfg.dcp.effective_dead_connection_timeout(),
+            Some(Duration::from_secs(2))
         );
     }
 

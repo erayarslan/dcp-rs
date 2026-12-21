@@ -1,8 +1,8 @@
 use crate::config::{Config, StreamOffset};
 use crate::connection::ResolvedStreamFilter;
 use crate::error::{DcpError, Result};
-use crate::event::{CollectionManifest, FailoverEntry, SystemEvent};
-use crate::protocol::opcodes::SystemEventType;
+use crate::event::{CollectionManifest, DcpEvent, FailoverEntry, SystemEvent};
+use crate::protocol::opcodes::{OsoSnapshotFlags, StreamEndReason, SystemEventType};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -67,6 +67,15 @@ pub struct AlternateAddress {
     pub ports: NodeServices,
 }
 
+impl NodeExt {
+    fn host_or_seed<'a>(&'a self, seed: &'a str) -> &'a str {
+        self.hostname
+            .as_deref()
+            .filter(|h| !h.is_empty() && *h != "$HOST")
+            .unwrap_or(seed)
+    }
+}
+
 impl ClusterConfig {
     /// Parses a Couchbase cluster map JSON payload.
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self> {
@@ -117,36 +126,52 @@ impl ClusterConfig {
         let seed_hostname = extract_host_part(seed_host);
         let use_external = self.should_use_external_addresses(seed_hostname);
 
-        // Prefer nodesExt when its index aligns with serverList and advertises KV ports.
-        let kv_nodes: Vec<&NodeExt> = self
+        // The active index addresses serverList. Match its service endpoint
+        // before consulting nodesExt for TLS and alternate ports.
+        let mut kv_nodes = self
             .nodes_ext
             .iter()
-            .filter(|n| n.services.kv.is_some() || n.services.kv_ssl.is_some())
-            .collect();
-        if let Some(node) = kv_nodes.get(idx) {
+            .filter(|n| n.services.kv.is_some() || n.services.kv_ssl.is_some());
+        let server = map
+            .server_list
+            .get(idx)
+            .map(|raw| normalize_server_entry(raw, seed_hostname));
+        let node = if let Some(addr) = &server {
+            let port = addr
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok());
+            kv_nodes.find(|n| {
+                n.services.kv == port
+                    && n.host_or_seed(seed_hostname)
+                        .trim_matches(['[', ']'])
+                        .eq_ignore_ascii_case(extract_host_part(addr))
+            })
+        } else {
+            kv_nodes.nth(idx)
+        };
+        if let Some(node) = node {
             if use_external
                 && let Some(ext) = node.alternate_addresses.get("external")
                 && let Some(port) = select_kv_port(&ext.ports, use_tls)
+                    .or_else(|| select_kv_port(&node.services, use_tls))
             {
                 return Some(format_host_port(&ext.hostname, port));
             }
             if let Some(port) = select_kv_port(&node.services, use_tls) {
-                let host = node
-                    .hostname
-                    .as_deref()
-                    .filter(|h| !h.is_empty() && *h != "$HOST")
-                    .unwrap_or(seed_hostname);
-                return Some(format_host_port(host, port));
+                return Some(format_host_port(node.host_or_seed(seed_hostname), port));
             }
         }
 
         // Fallback to serverList ("host:port" or "$HOST:11210").
-        if let Some(raw) = map.server_list.get(idx) {
-            return Some(normalize_server_entry(raw, seed_hostname));
+        if let Some(addr) = server {
+            if use_tls && extract_host_part(&addr).eq_ignore_ascii_case(seed_hostname) {
+                return Some(seed_host.to_owned());
+            }
+            return Some(addr);
         }
 
         // Minimal single-node configs omitting serverList/nodesExt map index 0 to the seed host.
-        if idx == 0 && kv_nodes.is_empty() && map.server_list.is_empty() {
+        if idx == 0 && node.is_none() && map.server_list.is_empty() {
             return Some(seed_host.to_owned());
         }
 
@@ -170,6 +195,9 @@ impl ClusterConfig {
             } else {
                 unassigned.push(vb);
             }
+        }
+        for group in by_node.values_mut() {
+            group.sort_unstable();
         }
         (by_node, unassigned)
     }
@@ -196,7 +224,7 @@ impl ClusterConfig {
 
 fn select_kv_port(services: &NodeServices, use_tls: bool) -> Option<u16> {
     if use_tls {
-        services.kv_ssl.or(services.kv)
+        services.kv_ssl
     } else {
         services.kv
     }
@@ -335,7 +363,7 @@ impl ManifestTracker {
         if new_uid < self.manifest_uid && !self.manifest.uid.is_empty() {
             return false;
         }
-        let advanced = new_uid > self.manifest_uid || self.manifest.uid.is_empty();
+        let advanced = self.manifest.uid_u64().is_none_or(|uid| new_uid > uid);
         self.manifest_uid = new_uid;
         self.scopes_by_id.clear();
         self.collections_by_id.clear();
@@ -418,6 +446,7 @@ impl ManifestTracker {
 
         let newer = meta.manifest_uid > self.manifest_uid;
         if meta.manifest_uid >= self.manifest_uid {
+            self.manifest_uid = meta.manifest_uid;
             match event.event_type {
                 SystemEventType::CreateScope => {
                     if let Some(name) = event.key_str() {
@@ -622,6 +651,124 @@ impl VBucketCheckpoint {
     }
 }
 
+pub(crate) type StreamKey = (u16, Option<u16>);
+
+/// Each stream ID has its own position, even when multiple streams have the same owner.
+#[derive(Debug, Default)]
+pub(crate) struct StreamCheckpoints {
+    streams: BTreeMap<StreamKey, VBucketCheckpoint>,
+    oso_high: HashMap<StreamKey, u64>,
+}
+
+impl StreamCheckpoints {
+    pub fn new(config: &Config, vbuckets: &[u16]) -> Result<Self> {
+        let mut checkpoints = Self::default();
+        for &vb in vbuckets {
+            let offset = config.stream_offsets.get(&vb).copied().unwrap_or_else(|| {
+                StreamOffset::from_beginning().with_flags(config.dcp.default_stream_flags)
+            });
+            offset.validate(vb, config.dcp.enable_stream_id)?;
+            checkpoints.insert(vb, offset);
+        }
+        Ok(checkpoints)
+    }
+
+    pub fn insert(&mut self, vb: u16, offset: StreamOffset) {
+        let key = (vb, offset.stream_id);
+        self.oso_high.remove(&key);
+        self.streams.insert(key, VBucketCheckpoint::new(offset));
+    }
+
+    pub fn active_vbuckets(&self) -> Vec<u16> {
+        let mut vbs: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(_, cp)| !cp.completed)
+            .map(|(&(vb, _), _)| vb)
+            .collect();
+        vbs.dedup();
+        vbs
+    }
+
+    pub fn active_offsets(&self, vb: u16) -> impl Iterator<Item = StreamOffset> + '_ {
+        self.streams
+            .range((vb, None)..=(vb, Some(u16::MAX)))
+            .filter(|(_, cp)| !cp.completed)
+            .map(|(_, cp)| cp.resume_offset())
+    }
+
+    pub fn for_node(&self, vbuckets: &[u16]) -> Self {
+        let mut subset = Self::default();
+        for &vb in vbuckets {
+            for offset in self.active_offsets(vb) {
+                subset.insert(vb, offset);
+            }
+        }
+        subset
+    }
+
+    pub fn resume(&self, key: StreamKey) -> Result<StreamOffset> {
+        self.streams
+            .get(&key)
+            .map(VBucketCheckpoint::resume_offset)
+            .ok_or_else(|| DcpError::Protocol(format!("missing stream checkpoint for {key:?}")))
+    }
+
+    pub fn record_failover(&mut self, key: StreamKey, log: &[FailoverEntry]) {
+        if let Some(cp) = self.streams.get_mut(&key) {
+            cp.completed = false;
+            cp.record_failover_log(log);
+        }
+    }
+
+    pub fn record(&mut self, event: &DcpEvent, reopening: bool) {
+        let key = (event.vbucket(), event.stream_id());
+        let Some(cp) = self.streams.get_mut(&key) else {
+            return;
+        };
+        match event {
+            DcpEvent::StreamOpened(so) => {
+                self.oso_high.remove(&key);
+                self.record_failover(key, &so.failover_log);
+            }
+            DcpEvent::Rollback(rb) => {
+                self.oso_high.remove(&key);
+                cp.offset.start_seqno = rb.rollback_seqno;
+                cp.record_seqno(rb.rollback_seqno);
+                cp.record_snapshot(rb.rollback_seqno, rb.rollback_seqno);
+            }
+            DcpEvent::SnapshotMarker(sm) => cp.record_snapshot(sm.start_seqno, sm.end_seqno),
+            DcpEvent::StreamEnd(se) => {
+                self.oso_high.remove(&key);
+                cp.completed = !reopening
+                    && matches!(se.reason, StreamEndReason::Ok | StreamEndReason::Closed);
+            }
+            // Advancing the resume point inside an unordered snapshot could
+            // skip lower sequence numbers after a disconnect or migration.
+            DcpEvent::OsoSnapshot(oso) => match oso.flags {
+                OsoSnapshotFlags::Start => {
+                    self.oso_high.insert(key, cp.offset.start_seqno);
+                }
+                OsoSnapshotFlags::End => {
+                    if let Some(high) = self.oso_high.remove(&key) {
+                        cp.record_seqno(high);
+                    }
+                }
+                OsoSnapshotFlags::Unknown(_) => {}
+            },
+            _ => {
+                if let Some(seqno) = event.seqno() {
+                    if let Some(high) = self.oso_high.get_mut(&key) {
+                        *high = (*high).max(seqno);
+                    } else {
+                        cp.record_seqno(seqno);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +804,65 @@ mod tests {
         let (tls, _) = cfg.group_vbuckets_by_node(&[0, 1], true, "10.0.0.1:11207");
         assert_eq!(tls["10.0.0.1:11207"], vec![0]);
         assert_eq!(tls["10.0.0.2:11207"], vec![1]);
+    }
+
+    #[test]
+    fn routes_using_server_list_even_when_nodes_ext_order_differs() {
+        let cfg = ClusterConfig::from_json_slice(
+            br#"{
+            "vBucketServerMap": {"serverList": ["a:11210","b:11210"],"vBucketMap":[[0],[1],[0]]},
+            "nodesExt": [
+                {"hostname":"b","services":{"kv":11210,"kvSSL":21207}},
+                {"hostname":"a","services":{"kv":11210,"kvSSL":11207}}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let (nodes, _) = cfg.group_vbuckets_by_node(&[2, 1, 0], true, "a:11207");
+        assert_eq!(nodes["a:11207"], [0, 2]);
+        assert_eq!(nodes["b:21207"], [1]);
+    }
+
+    #[test]
+    fn recovery_keeps_stream_ids_independent_and_replays_incomplete_oso() {
+        use crate::event::{OsoSnapshotEvent, RollbackEvent, SeqnoAdvancedEvent};
+        let mut progress = StreamCheckpoints::default();
+        for sid in [1, 2] {
+            progress.insert(0, StreamOffset::from_beginning().with_stream_id(sid));
+        }
+        let oso = |flags| {
+            DcpEvent::OsoSnapshot(OsoSnapshotEvent {
+                vbucket: 0,
+                stream_id: Some(1),
+                flags,
+            })
+        };
+        let advance = |sid, by_seqno| {
+            DcpEvent::SeqnoAdvanced(SeqnoAdvancedEvent {
+                vbucket: 0,
+                stream_id: Some(sid),
+                by_seqno,
+            })
+        };
+        progress.record(&advance(1, 4), false);
+        progress.record(&oso(OsoSnapshotFlags::Start), false);
+        progress.record(&advance(1, 12), false);
+        progress.record(&advance(2, 20), false);
+        progress.record(&advance(1, 6), false);
+        let migrated = progress.for_node(&[0]);
+        assert_eq!(migrated.resume((0, Some(1))).unwrap().start_seqno, 4);
+        assert_eq!(migrated.resume((0, Some(2))).unwrap().start_seqno, 20);
+        progress.record(&oso(OsoSnapshotFlags::End), false);
+        progress.record(
+            &DcpEvent::Rollback(RollbackEvent {
+                vbucket: 0,
+                stream_id: Some(2),
+                rollback_seqno: 5,
+            }),
+            false,
+        );
+        assert_eq!(progress.resume((0, Some(1))).unwrap().start_seqno, 12);
+        assert_eq!(progress.resume((0, Some(2))).unwrap().start_seqno, 5);
     }
 
     #[test]
@@ -746,7 +952,14 @@ mod tests {
             }),
         };
         assert!(tracker.apply_system_event(&drop_ev));
+        assert_eq!(tracker.manifest_uid(), 2);
+        assert!(!tracker.apply_system_event(&drop_ev));
+        assert!(!tracker.update_manifest(tracker.manifest().clone()));
         assert_eq!(tracker.resolve_collection_id("inventory", "orders"), None);
+        let dropped: CollectionManifest =
+            serde_json::from_str(r#"{"uid":"2","scopes":[]}"#).unwrap();
+        assert!(tracker.update_manifest(dropped));
+        assert_eq!(tracker.manifest().uid, "2");
 
         let recreated: CollectionManifest = serde_json::from_str(
             r#"{

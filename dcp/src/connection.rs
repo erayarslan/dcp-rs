@@ -1,5 +1,6 @@
 use crate::cluster::{
-    ClusterConfig, ManifestTracker, VBucketCheckpoint, is_match_all_wildcard, is_wildcard_pattern,
+    ClusterConfig, ManifestTracker, StreamCheckpoints, StreamKey, is_match_all_wildcard,
+    is_wildcard_pattern,
 };
 use crate::config::{Config, DcpConnectionRole, SnapshotMarkerVersion, StreamOffset};
 use crate::error::{DcpError, Result, Status};
@@ -11,7 +12,7 @@ use crate::protocol::opcodes::{
     HelloFeature, Magic, NegotiatedFeatures, StreamEndReason, StreamFlags, SystemEventType,
     VBucketState, cmd, dcp_open_flags, flow_control_ack_bytes, server_cmd,
 };
-use crate::protocol::packet::{FramingExtras, Packet};
+use crate::protocol::packet::{FramingExtras, Packet, PacketReadState};
 use crate::protocol::scram::{ScramClient, SelectedMechanism, encode_plain_payload};
 use crate::transport::{ShutdownHandle, Transport};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -57,21 +58,7 @@ pub(crate) enum NodeCommand {
     FlushBufferAck,
     RequestClusterConfig,
     RequestCollectionsManifest,
-    UpdateFilter(ResolvedStreamFilter),
-}
-
-/// Topology/manifest signal emitted by a node streaming loop to the cluster coordinator.
-#[derive(Debug)]
-pub(crate) enum TopologySignal {
-    ClusterConfigUpdated(ClusterConfig),
-    ManifestUpdated {
-        manifest_uid: u64,
-        manifest: CollectionManifest,
-    },
-    VBucketNeedsReroute {
-        vbucket: u16,
-        checkpoint: VBucketCheckpoint,
-    },
+    UpdateFilter(ResolvedStreamFilter, u64),
 }
 
 /// State handed off when promoting a single-node session to multi-node orchestration.
@@ -81,7 +68,7 @@ pub(crate) struct ClusterPromotion {
     pub manifest_uid: u64,
     pub manifest: Option<ManifestTracker>,
     pub filter: ResolvedStreamFilter,
-    pub checkpoints: HashMap<u16, VBucketCheckpoint>,
+    pub checkpoints: StreamCheckpoints,
 }
 
 /// Result of a single-node streaming loop execution.
@@ -93,6 +80,24 @@ pub(crate) enum NodeStreamOutcome {
     PromoteToCluster(Box<ClusterPromotion>),
 }
 
+/// Per-connection bookkeeping shared by direct callbacks and worker commands.
+#[derive(Default)]
+struct StreamState {
+    checkpoints: StreamCheckpoints,
+    pending_requests: HashMap<u32, StreamKey>,
+    active_streams: HashMap<StreamKey, u32>,
+    pending_snapshot_acks: HashMap<StreamKey, (u32, u64)>,
+    pending_rollback_failovers: HashMap<u32, StreamKey>,
+    pending_close_for_reopen: HashMap<u32, StreamKey>,
+    reopening_old_opaques: HashSet<u32>,
+    stale_pending_requests: HashSet<u32>,
+    waiting_manifest_reopen: HashMap<StreamKey, Instant>,
+    waiting_topology_reopen: HashSet<StreamKey>,
+    unacked_bytes: u32,
+    manifest_refresh_in_flight: bool,
+    config_refresh_in_flight: bool,
+}
+
 /// Backend powering [`StreamContext`], supporting both direct single-node connections and
 /// multi-node cluster orchestration with identical methods.
 pub(crate) enum StreamContextBackend<'a> {
@@ -101,9 +106,9 @@ pub(crate) enum StreamContextBackend<'a> {
         filter: &'a ResolvedStreamFilter,
         cluster_config: Option<&'a ClusterConfig>,
         manifest: Option<&'a ManifestTracker>,
-        pending_requests: &'a mut HashMap<u32, (u16, Option<u16>)>,
-        active_streams: &'a mut HashMap<(u16, Option<u16>), u32>,
-        checkpoints: &'a mut HashMap<u16, VBucketCheckpoint>,
+        pending_requests: &'a mut HashMap<u32, StreamKey>,
+        active_streams: &'a mut HashMap<StreamKey, u32>,
+        checkpoints: &'a mut StreamCheckpoints,
         unacked_bytes: &'a mut u32,
         flow_control_enabled: bool,
         manifest_refresh_in_flight: &'a mut bool,
@@ -133,18 +138,36 @@ impl std::fmt::Debug for StreamContextBackend<'_> {
 /// and multi-node clusters.
 #[derive(Debug)]
 pub struct StreamContext<'a> {
+    pub(crate) delivery: DeliveryInfo,
+    enable_stream_id: bool,
     backend: StreamContextBackend<'a>,
     stop_requested: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DeliveryInfo {
+    marker: Option<u32>,
+    pub auto_ack: Option<u32>,
+    pub reopening: bool,
+}
+
 impl<'a> StreamContext<'a> {
+    /// Opaque token for the current snapshot marker. Save this when manually acknowledging snapshots.
+    pub const fn snapshot_opaque(&self) -> Option<u32> {
+        self.delivery.marker
+    }
+
     pub(crate) fn from_cluster(
+        delivery: DeliveryInfo,
+        enable_stream_id: bool,
         features: NegotiatedFeatures,
         cluster_config: Option<&'a ClusterConfig>,
         manifest: Option<&'a ManifestTracker>,
         dispatch: &'a mut dyn FnMut(Option<u16>, NodeCommand) -> Result<()>,
     ) -> Self {
         Self {
+            delivery,
+            enable_stream_id,
             backend: StreamContextBackend::Cluster {
                 features,
                 cluster_config,
@@ -188,6 +211,7 @@ impl<'a> StreamContext<'a> {
     /// When `enable_stream_id` is enabled, set `offset.stream_id = Some(sid)` (`1..=65535`) to run
     /// multiple concurrent streams for the same vBucket.
     pub fn open_stream(&mut self, vbucket: u16, offset: StreamOffset) -> Result<()> {
+        offset.validate(vbucket, self.enable_stream_id)?;
         match &mut self.backend {
             StreamContextBackend::Direct {
                 conn,
@@ -198,7 +222,7 @@ impl<'a> StreamContext<'a> {
             } => {
                 let opaque = conn.send_single_stream_request(vbucket, offset, filter)?;
                 pending_requests.insert(opaque, (vbucket, offset.stream_id));
-                checkpoints.insert(vbucket, VBucketCheckpoint::new(offset));
+                checkpoints.insert(vbucket, offset);
                 Ok(())
             }
             StreamContextBackend::Cluster { dispatch, .. } => {
@@ -339,7 +363,6 @@ impl<'a> StreamContext<'a> {
 }
 
 /// Per-connection DCP protocol session (no global mutable state).
-#[derive(Debug)]
 pub struct Connection {
     transport: Transport,
     features: NegotiatedFeatures,
@@ -347,6 +370,15 @@ pub struct Connection {
     read_scratch: Vec<u8>,
     write_scratch: Vec<u8>,
     pending_cluster_events: VecDeque<ClusterMapChangedEvent>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("connected_host", &self.connected_host())
+            .field("features", &self.features)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Connection {
@@ -404,12 +436,12 @@ impl Connection {
     fn send_and_recv(&mut self, packet: &Packet) -> Result<Packet> {
         self.send_packet(packet)?;
         self.transport.flush()?;
-        self.read_response_for_opaque(packet.opaque)
+        self.read_response(packet.command, packet.opaque)
     }
 
     /// Reads until the response matching `expected_opaque` arrives, safely queueing any duplex
     /// server-initiated `ClustermapChangeNotification` (`0x82`) injected mid-command.
-    fn read_response_for_opaque(&mut self, expected_opaque: u32) -> Result<Packet> {
+    fn read_response(&mut self, command: u8, expected_opaque: u32) -> Result<Packet> {
         loop {
             let packet =
                 Packet::read_from(&mut self.transport, self.features, &mut self.read_scratch)?;
@@ -431,6 +463,16 @@ impl Connection {
                 }
                 continue;
             }
+            if packet.command == cmd::DCP_NOOP && packet.magic.is_request() {
+                self.respond_to_noop(packet.opaque)?;
+                continue;
+            }
+            if packet.magic != Magic::ServerResponse || packet.command != command {
+                return Err(DcpError::Protocol(format!(
+                    "expected response to 0x{command:02x}, received {:?} 0x{:02x}",
+                    packet.magic, packet.command
+                )));
+            }
             if packet.opaque != expected_opaque {
                 return Err(DcpError::Protocol(format!(
                     "unexpected opaque in response: got {}, expected {expected_opaque}",
@@ -439,6 +481,11 @@ impl Connection {
             }
             return Ok(packet);
         }
+    }
+
+    fn respond_to_noop(&mut self, opaque: u32) -> Result<()> {
+        self.send_packet(&Packet::response(cmd::DCP_NOOP, opaque, Status::Success))?;
+        self.transport.flush()
     }
 
     /// Runs HELLO, SASL authentication, and `SELECT_BUCKET`.
@@ -496,7 +543,13 @@ impl Connection {
         ensure_success(&resp)?;
 
         let mut negotiated = NegotiatedFeatures::empty();
-        for &chunk in resp.value.as_chunks::<2>().0 {
+        let (codes, remainder) = resp.value.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(DcpError::Protocol(
+                "truncated HELLO feature code".to_owned(),
+            ));
+        }
+        for &chunk in codes {
             let code = u16::from_be_bytes(chunk);
             negotiated.insert_code(code);
         }
@@ -713,8 +766,9 @@ impl Connection {
 
         let mut stats = Vec::new();
         loop {
-            let resp = self.read_response_for_opaque(opaque)?;
+            let mut resp = self.read_response(cmd::STAT, opaque)?;
             ensure_success(&resp)?;
+            resp.decompress_value()?;
             if resp.key.is_empty() && resp.value.is_empty() {
                 break;
             }
@@ -788,6 +842,16 @@ impl Connection {
         self.send_packet(&pkt)?;
         self.transport.flush()?;
         Ok(opaque)
+    }
+
+    fn queue_cluster_config(&mut self, config: ClusterConfig) {
+        self.pending_cluster_events
+            .push_back(ClusterMapChangedEvent {
+                bucket: config.name.clone(),
+                rev_epoch: config.rev_epoch,
+                rev: config.rev,
+                config: Some(config),
+            });
     }
 
     fn send_get_cluster_config_async(&mut self) -> Result<u32> {
@@ -991,9 +1055,6 @@ impl Connection {
         &mut self,
         config: &Config,
     ) -> Result<(ResolvedStreamFilter, u64, Option<ManifestTracker>)> {
-        if !self.features.contains(HelloFeature::Collections) {
-            return Ok((ResolvedStreamFilter::All, 0, None));
-        }
         if !config.scope_only && config.collection_names.is_empty() {
             return Ok((ResolvedStreamFilter::All, 0, None));
         }
@@ -1008,6 +1069,20 @@ impl Connection {
 
         if scope_match_all && coll_match_all {
             return Ok((ResolvedStreamFilter::All, 0, None));
+        }
+        if !self.features.contains(HelloFeature::Collections) {
+            if config.scope_name == "_default"
+                && (coll_match_all
+                    || config
+                        .collection_names
+                        .iter()
+                        .all(|name| name == "_default"))
+            {
+                return Ok((ResolvedStreamFilter::All, 0, None));
+            }
+            return Err(DcpError::Protocol(
+                "requested filter requires server support for collections".to_owned(),
+            ));
         }
 
         if !scope_is_wildcard && coll_match_all {
@@ -1100,16 +1175,8 @@ impl Connection {
     where
         F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
     {
-        let checkpoints: HashMap<u16, VBucketCheckpoint> = vbuckets
-            .iter()
-            .map(|&vb| {
-                let offset = config.stream_offsets.get(&vb).copied().unwrap_or_else(|| {
-                    StreamOffset::from_beginning().with_flags(config.dcp.default_stream_flags)
-                });
-                (vb, VBucketCheckpoint::new(offset))
-            })
-            .collect();
-        let _ = self.run_stream_loop(
+        let checkpoints = StreamCheckpoints::new(config, vbuckets)?;
+        let outcome = self.run_stream_loop(
             config,
             vbuckets,
             checkpoints,
@@ -1119,29 +1186,31 @@ impl Connection {
             None,
             None,
             listener,
-            &mut |_| Ok(false),
         )?;
-        Ok(())
+        match outcome {
+            NodeStreamOutcome::Stopped => Ok(()),
+            NodeStreamOutcome::PromoteToCluster(_) => Err(DcpError::Protocol(
+                "stream moved to another node; use Dcp for automatic migration".to_owned(),
+            )),
+        }
     }
 
     /// Core streaming engine shared by single-node connections and multi-node cluster workers.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(crate) fn run_stream_loop<F, T>(
+    pub(crate) fn run_stream_loop<F>(
         &mut self,
         config: &Config,
         vbuckets: &[u16],
-        mut checkpoints: HashMap<u16, VBucketCheckpoint>,
+        checkpoints: StreamCheckpoints,
         mut filter: ResolvedStreamFilter,
         mut known_manifest_uid: u64,
         mut cluster_config: Option<ClusterConfig>,
         mut manifest_tracker: Option<ManifestTracker>,
         cmd_rx: Option<&Receiver<NodeCommand>>,
         listener: &mut F,
-        on_topology: &mut T,
     ) -> Result<NodeStreamOutcome>
     where
         F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
-        T: FnMut(TopologySignal) -> Result<bool>,
     {
         if let Some(cc) = &cluster_config
             && let Some(uid) = cc.collections_manifest_uid_u64()
@@ -1152,20 +1221,19 @@ impl Connection {
             known_manifest_uid = known_manifest_uid.max(mt.manifest_uid());
         }
 
-        let mut pending_requests =
-            self.send_stream_requests_from_checkpoints(vbuckets, &checkpoints, &filter)?;
-        let mut active_streams: HashMap<(u16, Option<u16>), u32> =
-            HashMap::with_capacity(vbuckets.len());
-        let mut pending_snapshot_acks: HashMap<(u16, Option<u16>), (u32, u64)> = HashMap::new();
-        let mut pending_rollback_failovers: HashMap<u32, (u16, Option<u16>, u64)> = HashMap::new();
-        let mut pending_close_for_reopen: HashMap<u32, (u16, Option<u16>)> = HashMap::new();
-        let mut reopening_old_opaques: HashSet<u32> = HashSet::new();
-        let mut stale_pending_requests: HashSet<u32> = HashSet::new();
-        let mut waiting_manifest_reopen: HashSet<u16> = HashSet::new();
-        let mut failed_filter: Option<ResolvedStreamFilter> = None;
-        let mut manifest_refresh_in_flight = false;
-        let mut config_refresh_in_flight = false;
+        let mut state = StreamState {
+            pending_requests: self.send_stream_requests_from_checkpoints(
+                vbuckets,
+                &checkpoints,
+                &filter,
+            )?,
+            active_streams: HashMap::with_capacity(vbuckets.len()),
+            checkpoints,
+            ..StreamState::default()
+        };
+        let mut last_topology_poll = Instant::now();
         let mut last_manifest_poll = Instant::now();
+        let mut target_manifest_uid = known_manifest_uid;
 
         let flow_control_enabled = config.dcp.connection_buffer_size > 0;
         let ack_threshold = if flow_control_enabled {
@@ -1216,78 +1284,127 @@ impl Connection {
         };
 
         let mut current_socket_timeout = compute_socket_timeout(false);
-        if current_socket_timeout.is_some() {
-            self.transport.set_read_timeout(current_socket_timeout)?;
-        }
+        self.transport.set_read_timeout(current_socket_timeout)?;
 
-        let mut unacked_bytes: u32 = 0;
+        let mut read_state = PacketReadState::default();
         let mut last_activity = Instant::now();
 
-        // Drain any ServerRequest ClustermapChangeNotification buffered during handshake.
-        for cm_ev in self.take_pending_cluster_events() {
-            if let Some(ref cfg_new) = cm_ev.config {
-                let newer = cluster_config
-                    .as_ref()
-                    .is_none_or(|cur| cfg_new.is_newer_than(cur));
-                if newer {
-                    cluster_config = Some(cfg_new.clone());
-                    if on_topology(TopologySignal::ClusterConfigUpdated(cfg_new.clone()))? {
-                        return Ok(NodeStreamOutcome::PromoteToCluster(Box::new(
-                            ClusterPromotion {
-                                cluster_config: cfg_new.clone(),
-                                manifest_uid: known_manifest_uid,
-                                manifest: manifest_tracker,
-                                filter,
-                                checkpoints,
-                            },
-                        )));
-                    }
-                }
-            }
-            let stop = invoke_direct_listener(
-                self,
-                DcpEvent::ClusterMapChanged(cm_ev),
-                &filter,
-                cluster_config.as_ref(),
-                manifest_tracker.as_ref(),
-                &mut pending_requests,
-                &mut active_streams,
-                &mut checkpoints,
-                &mut unacked_bytes,
-                flow_control_enabled,
-                &mut manifest_refresh_in_flight,
-                &mut config_refresh_in_flight,
-                listener,
-            )?;
-            if stop {
-                return Ok(NodeStreamOutcome::Stopped);
-            }
-        }
-
+        let mut retry_local = false;
         while !self.transport.shutdown_handle().is_closed() {
             // Drain any coordinator commands when running as a multi-node worker.
             if let Some(rx) = cmd_rx {
                 while let Ok(cmd_msg) = rx.try_recv() {
                     self.apply_node_command(
                         cmd_msg,
+                        &mut known_manifest_uid,
                         &mut filter,
-                        &mut pending_requests,
-                        &mut active_streams,
-                        &mut checkpoints,
-                        &mut pending_close_for_reopen,
-                        &mut reopening_old_opaques,
-                        &mut stale_pending_requests,
-                        &mut waiting_manifest_reopen,
-                        &mut unacked_bytes,
-                        flow_control_enabled,
-                        &mut manifest_refresh_in_flight,
-                        &mut config_refresh_in_flight,
+                        &mut state,
+                        config,
                     )?;
                 }
             }
 
-            // Adjust socket read timeout if waiting_manifest_reopen status toggled.
-            let desired_timeout = compute_socket_timeout(!waiting_manifest_reopen.is_empty());
+            if let Some(cm_ev) = self.pending_cluster_events.pop_front() {
+                let mut promoted_cfg: Option<ClusterConfig> = None;
+
+                if let Some(ref cfg_new) = cm_ev.config {
+                    if let Some(new_uid) = cfg_new.collections_manifest_uid_u64()
+                        && new_uid > known_manifest_uid
+                        && config.dcp.auto_handle_manifest_changes
+                        && self.features.contains(HelloFeature::Collections)
+                    {
+                        target_manifest_uid = target_manifest_uid.max(new_uid);
+                        if !state.manifest_refresh_in_flight {
+                            self.send_get_collections_manifest_async()?;
+                            state.manifest_refresh_in_flight = true;
+                            last_manifest_poll = Instant::now();
+                        }
+                    }
+                    let is_newer = cluster_config
+                        .as_ref()
+                        .is_none_or(|cur| cfg_new.is_newer_than(cur));
+                    if is_newer && cfg_new.num_vbuckets() > 0 {
+                        cluster_config = Some(cfg_new.clone());
+                        if !is_worker_mode
+                            && config.dcp.auto_handle_topology_changes
+                            && self.cluster_requires_migration(cfg_new, config, &state.checkpoints)
+                        {
+                            promoted_cfg = Some(cfg_new.clone());
+                        }
+                    }
+                } else if (config.dcp.auto_handle_topology_changes
+                    || config.dcp.auto_handle_manifest_changes)
+                    && !state.config_refresh_in_flight
+                {
+                    // Brief notification (no JSON payload): fetch full cluster config asynchronously.
+                    self.send_get_cluster_config_async()?;
+                    state.config_refresh_in_flight = true;
+                }
+
+                let stop = invoke_direct_listener(
+                    self,
+                    config,
+                    &mut state,
+                    DeliveryInfo::default(),
+                    DcpEvent::ClusterMapChanged(cm_ev),
+                    &filter,
+                    cluster_config.as_ref(),
+                    manifest_tracker.as_ref(),
+                    listener,
+                )?;
+                if stop {
+                    return Ok(NodeStreamOutcome::Stopped);
+                }
+                if let Some(cfg_new) = promoted_cfg {
+                    return Ok(NodeStreamOutcome::PromoteToCluster(Box::new(
+                        ClusterPromotion {
+                            cluster_config: cfg_new,
+                            manifest_uid: known_manifest_uid,
+                            manifest: manifest_tracker,
+                            filter,
+                            checkpoints: state.checkpoints,
+                        },
+                    )));
+                }
+
+                continue;
+            }
+            if retry_local {
+                retry_local = false;
+                if let Some(cfg) = &cluster_config {
+                    for (vb, sid) in std::mem::take(&mut state.waiting_topology_reopen) {
+                        if cfg
+                            .active_node_for_vbucket(
+                                vb,
+                                config.tls_enabled(),
+                                self.connected_host(),
+                            )
+                            .as_deref()
+                            == Some(self.connected_host())
+                        {
+                            let offset = state.checkpoints.resume((vb, sid))?;
+                            let opaque = self.send_single_stream_request(vb, offset, &filter)?;
+                            state.pending_requests.insert(opaque, (vb, sid));
+                        } else if !is_worker_mode {
+                            state.waiting_topology_reopen.insert((vb, sid));
+                        }
+                    }
+                }
+            }
+            if !state.waiting_topology_reopen.is_empty()
+                && !state.config_refresh_in_flight
+                && last_topology_poll.elapsed() >= config.dcp.topology_retry_interval
+            {
+                self.send_get_cluster_config_async()?;
+                state.config_refresh_in_flight = true;
+                last_topology_poll = Instant::now();
+            }
+
+            let waiting_manifest = !state.waiting_manifest_reopen.is_empty()
+                || target_manifest_uid > known_manifest_uid;
+            let desired_timeout = compute_socket_timeout(
+                waiting_manifest || !state.waiting_topology_reopen.is_empty(),
+            );
             if desired_timeout != current_socket_timeout {
                 self.transport.set_read_timeout(desired_timeout)?;
                 current_socket_timeout = desired_timeout;
@@ -1295,7 +1412,7 @@ impl Connection {
 
             // Periodically refresh the manifest when waiting for dropped collections to reappear
             // or when watching a dynamic wildcard filter that can match newly created collections.
-            let effective_manifest_poll = if !waiting_manifest_reopen.is_empty()
+            let effective_manifest_poll = if waiting_manifest
                 && config.dcp.auto_handle_manifest_changes
                 && self.features.contains(HelloFeature::Collections)
             {
@@ -1309,112 +1426,49 @@ impl Connection {
                 wildcard_manifest_poll_interval
             };
             if let Some(interval) = effective_manifest_poll
-                && !manifest_refresh_in_flight
+                && !state.manifest_refresh_in_flight
                 && last_manifest_poll.elapsed() >= interval
             {
                 self.send_get_collections_manifest_async()?;
-                manifest_refresh_in_flight = true;
+                state.manifest_refresh_in_flight = true;
                 last_manifest_poll = Instant::now();
             }
 
-            let packet =
-                match Packet::read_from(&mut self.transport, self.features, &mut self.read_scratch)
+            let previous_progress = read_state.bytes_read;
+            let packet = match Packet::read_incremental(
+                &mut self.transport,
+                self.features,
+                &mut self.read_scratch,
+                &mut read_state,
+            ) {
+                Ok(p) => {
+                    last_activity = Instant::now();
+                    p
+                }
+                Err(_) if self.transport.shutdown_handle().is_closed() => {
+                    return Ok(NodeStreamOutcome::Stopped);
+                }
+                Err(DcpError::Io(ref io_err))
+                    if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
-                    Ok(p) => {
+                    if read_state.bytes_read != previous_progress {
                         last_activity = Instant::now();
-                        p
-                    }
-                    Err(_) if self.transport.shutdown_handle().is_closed() => {
-                        return Ok(NodeStreamOutcome::Stopped);
-                    }
-                    Err(DcpError::Io(ref io_err))
-                        if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                    {
-                        if let Some(timeout) = dead_timeout {
-                            let idle = last_activity.elapsed();
-                            if idle >= timeout {
-                                return Err(DcpError::DeadConnection { idle });
-                            }
+                    } else if let Some(timeout) = dead_timeout {
+                        let idle = last_activity.elapsed();
+                        if idle >= timeout {
+                            return Err(DcpError::DeadConnection { idle });
                         }
-                        continue;
                     }
-                    Err(e) => return Err(e),
-                };
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             // 1. Handle duplex ServerRequest packets (magic 0x82), e.g. ClustermapChangeNotification.
             if packet.magic == Magic::ServerRequest {
                 if packet.command == server_cmd::CLUSTERMAP_CHANGE_NOTIFICATION {
                     let cm_ev = packet.into_clustermap_change_notification()?;
-                    let mut should_promote = false;
-                    let mut promoted_cfg: Option<ClusterConfig> = None;
-
-                    if let Some(ref cfg_new) = cm_ev.config {
-                        if let Some(new_uid) = cfg_new.collections_manifest_uid_u64()
-                            && new_uid > known_manifest_uid
-                            && config.dcp.auto_handle_manifest_changes
-                            && !manifest_refresh_in_flight
-                            && self.features.contains(HelloFeature::Collections)
-                        {
-                            self.send_get_collections_manifest_async()?;
-                            manifest_refresh_in_flight = true;
-                            last_manifest_poll = Instant::now();
-                        }
-                        let is_newer = cluster_config
-                            .as_ref()
-                            .is_none_or(|cur| cfg_new.is_newer_than(cur));
-                        if is_newer {
-                            cluster_config = Some(cfg_new.clone());
-                            if on_topology(TopologySignal::ClusterConfigUpdated(cfg_new.clone()))?
-                                || (!is_worker_mode
-                                    && config.dcp.auto_handle_topology_changes
-                                    && self.cluster_requires_migration(
-                                        cfg_new,
-                                        config,
-                                        &checkpoints,
-                                    ))
-                            {
-                                should_promote = true;
-                                promoted_cfg = Some(cfg_new.clone());
-                            }
-                        }
-                    } else if (config.dcp.auto_handle_topology_changes
-                        || config.dcp.auto_handle_manifest_changes)
-                        && !config_refresh_in_flight
-                    {
-                        // Brief notification (no JSON payload): fetch full cluster config asynchronously.
-                        self.send_get_cluster_config_async()?;
-                        config_refresh_in_flight = true;
-                    }
-
-                    let stop = invoke_direct_listener(
-                        self,
-                        DcpEvent::ClusterMapChanged(cm_ev),
-                        &filter,
-                        cluster_config.as_ref(),
-                        manifest_tracker.as_ref(),
-                        &mut pending_requests,
-                        &mut active_streams,
-                        &mut checkpoints,
-                        &mut unacked_bytes,
-                        flow_control_enabled,
-                        &mut manifest_refresh_in_flight,
-                        &mut config_refresh_in_flight,
-                        listener,
-                    )?;
-                    if stop {
-                        return Ok(NodeStreamOutcome::Stopped);
-                    }
-                    if should_promote && let Some(cfg_new) = promoted_cfg {
-                        return Ok(NodeStreamOutcome::PromoteToCluster(Box::new(
-                            ClusterPromotion {
-                                cluster_config: cfg_new,
-                                manifest_uid: known_manifest_uid,
-                                manifest: manifest_tracker,
-                                filter,
-                                checkpoints,
-                            },
-                        )));
-                    }
+                    self.pending_cluster_events.push_back(cm_ev);
                 } else {
                     log::debug!(
                         "ignoring unsupported ServerRequest opcode 0x{:02x}",
@@ -1426,9 +1480,7 @@ impl Connection {
 
             // 2. Server-initiated DCP_NOOP keep-alive.
             if packet.command == cmd::DCP_NOOP && packet.magic.is_request() {
-                let ack = Packet::response(cmd::DCP_NOOP, packet.opaque, Status::Success);
-                self.send_packet(&ack)?;
-                self.transport.flush()?;
+                self.respond_to_noop(packet.opaque)?;
                 continue;
             }
 
@@ -1436,80 +1488,19 @@ impl Connection {
             if packet.magic.is_response() {
                 match packet.command {
                     cmd::GET_CLUSTER_CONFIG => {
-                        config_refresh_in_flight = false;
+                        state.config_refresh_in_flight = false;
                         if packet.status.is_success() {
                             let mut pkt = packet;
                             pkt.decompress_value()?;
                             let cfg_new = ClusterConfig::from_json_slice(&pkt.value)?;
-                            let rev_epoch = cfg_new.rev_epoch;
-                            let rev = cfg_new.rev;
-                            let bucket = cfg_new.name.clone();
-                            let is_newer = cluster_config
-                                .as_ref()
-                                .is_none_or(|cur| cfg_new.is_newer_than(cur));
-                            if let Some(new_uid) = cfg_new.collections_manifest_uid_u64()
-                                && new_uid > known_manifest_uid
-                                && config.dcp.auto_handle_manifest_changes
-                                && !manifest_refresh_in_flight
-                                && self.features.contains(HelloFeature::Collections)
-                            {
-                                self.send_get_collections_manifest_async()?;
-                                manifest_refresh_in_flight = true;
-                                last_manifest_poll = Instant::now();
-                            }
-                            if is_newer {
-                                cluster_config = Some(cfg_new.clone());
-                            }
-                            let should_promote =
-                                on_topology(TopologySignal::ClusterConfigUpdated(cfg_new.clone()))?
-                                    || (!is_worker_mode
-                                        && config.dcp.auto_handle_topology_changes
-                                        && self.cluster_requires_migration(
-                                            &cfg_new,
-                                            config,
-                                            &checkpoints,
-                                        ));
-
-                            let stop = invoke_direct_listener(
-                                self,
-                                DcpEvent::ClusterMapChanged(ClusterMapChangedEvent {
-                                    bucket,
-                                    rev_epoch,
-                                    rev,
-                                    config: Some(cfg_new.clone()),
-                                }),
-                                &filter,
-                                cluster_config.as_ref(),
-                                manifest_tracker.as_ref(),
-                                &mut pending_requests,
-                                &mut active_streams,
-                                &mut checkpoints,
-                                &mut unacked_bytes,
-                                flow_control_enabled,
-                                &mut manifest_refresh_in_flight,
-                                &mut config_refresh_in_flight,
-                                listener,
-                            )?;
-                            if stop {
-                                return Ok(NodeStreamOutcome::Stopped);
-                            }
-                            if should_promote {
-                                return Ok(NodeStreamOutcome::PromoteToCluster(Box::new(
-                                    ClusterPromotion {
-                                        cluster_config: cfg_new,
-                                        manifest_uid: known_manifest_uid,
-                                        manifest: manifest_tracker,
-                                        filter,
-                                        checkpoints,
-                                    },
-                                )));
-                            }
+                            self.queue_cluster_config(cfg_new);
+                            retry_local = true;
                         } else {
                             log::warn!("async GET_CLUSTER_CONFIG returned {}", packet.status);
                         }
                     }
                     cmd::COLLECTIONS_GET_MANIFEST => {
-                        manifest_refresh_in_flight = false;
+                        state.manifest_refresh_in_flight = false;
                         if packet.status.is_success() {
                             let mut pkt = packet;
                             pkt.decompress_value()?;
@@ -1517,24 +1508,31 @@ impl Connection {
                                 .map_err(|e| {
                                 DcpError::Protocol(format!("parse collections manifest JSON: {e}"))
                             })?;
-                            let new_uid = manifest.uid_u64().unwrap_or(0);
+                            let new_uid = manifest.uid_u64().ok_or_else(|| {
+                                DcpError::Protocol("invalid collections manifest UID".to_owned())
+                            })?;
+                            if new_uid < known_manifest_uid.max(target_manifest_uid)
+                                || manifest_tracker
+                                    .as_ref()
+                                    .is_some_and(|mt| mt.manifest_uid() > new_uid)
+                            {
+                                continue;
+                            }
                             let advanced = if let Some(mt) = &mut manifest_tracker {
                                 mt.update_manifest(manifest.clone())
                             } else {
                                 let mt = ManifestTracker::from_manifest(manifest.clone());
-                                let adv = new_uid > known_manifest_uid || known_manifest_uid == 0;
                                 manifest_tracker = Some(mt);
-                                adv
+                                true
                             };
                             known_manifest_uid = known_manifest_uid.max(new_uid);
 
                             if advanced {
-                                let _ = on_topology(TopologySignal::ManifestUpdated {
-                                    manifest_uid: new_uid,
-                                    manifest: manifest.clone(),
-                                })?;
                                 let stop = invoke_direct_listener(
                                     self,
+                                    config,
+                                    &mut state,
+                                    DeliveryInfo::default(),
                                     DcpEvent::ManifestChanged(ManifestChangedEvent {
                                         manifest_uid: new_uid,
                                         manifest,
@@ -1542,13 +1540,6 @@ impl Connection {
                                     &filter,
                                     cluster_config.as_ref(),
                                     manifest_tracker.as_ref(),
-                                    &mut pending_requests,
-                                    &mut active_streams,
-                                    &mut checkpoints,
-                                    &mut unacked_bytes,
-                                    flow_control_enabled,
-                                    &mut manifest_refresh_in_flight,
-                                    &mut config_refresh_in_flight,
                                     listener,
                                 )?;
                                 if stop {
@@ -1561,86 +1552,70 @@ impl Connection {
                                 && let Some(mt) = &manifest_tracker
                                 && let Some(new_filter) = mt.resolve_filter(config)
                             {
-                                let filter_changed = new_filter != filter;
-                                let differs_from_failed = failed_filter
-                                    .as_ref()
-                                    .is_none_or(|failed| failed != &new_filter);
-
-                                if filter_changed {
-                                    filter = new_filter;
-                                    failed_filter = None;
-                                    stale_pending_requests.extend(pending_requests.keys().copied());
-                                    // Gracefully close active streams and reopen them once DCP_CLOSE_STREAM completes.
-                                    let active_entries: Vec<((u16, Option<u16>), u32)> =
-                                        active_streams.drain().collect();
-                                    for ((vb, sid), old_opaque) in active_entries {
-                                        reopening_old_opaques.insert(old_opaque);
-                                        let close_opaque = self.send_close_stream_async(vb, sid)?;
-                                        pending_close_for_reopen.insert(close_opaque, (vb, sid));
-                                    }
-                                }
-                                // Reopen any streams that ended with FilterEmpty / UnknownCollection,
-                                // avoiding re-submitting a filter that already failed against the server.
-                                if !waiting_manifest_reopen.is_empty() && differs_from_failed {
-                                    failed_filter = None;
-                                    let to_reopen: Vec<u16> =
-                                        waiting_manifest_reopen.drain().collect();
-                                    for vb in to_reopen {
-                                        let offset = checkpoints.get(&vb).map_or_else(
-                                            StreamOffset::from_beginning,
-                                            VBucketCheckpoint::resume_offset,
-                                        );
-                                        let opaque =
-                                            self.send_single_stream_request(vb, offset, &filter)?;
-                                        pending_requests.insert(opaque, (vb, offset.stream_id));
-                                    }
-                                }
+                                self.apply_node_command(
+                                    NodeCommand::UpdateFilter(new_filter, new_uid),
+                                    &mut known_manifest_uid,
+                                    &mut filter,
+                                    &mut state,
+                                    config,
+                                )?;
                             }
                         } else {
                             log::warn!("async COLLECTIONS_GET_MANIFEST returned {}", packet.status);
                         }
                     }
                     cmd::DCP_GET_FAILOVER_LOG => {
-                        if let Some((vb, sid, rollback_seqno)) =
-                            pending_rollback_failovers.remove(&packet.opaque)
+                        if let Some((vb, sid)) =
+                            state.pending_rollback_failovers.remove(&packet.opaque)
                         {
                             ensure_success(&packet)?;
                             let failover_log = packet.parse_failover_log()?;
-                            let cp = checkpoints.entry(vb).or_insert_with(|| {
-                                VBucketCheckpoint::new(StreamOffset::from_beginning())
-                            });
-                            cp.record_failover_log(&failover_log);
-                            cp.offset.start_seqno = rollback_seqno;
-                            cp.offset.snap_start_seqno = rollback_seqno;
-                            cp.offset.snap_end_seqno = rollback_seqno;
-                            cp.offset.stream_id = sid;
-                            let offset = cp.resume_offset();
+                            state.checkpoints.record_failover((vb, sid), &failover_log);
+                            let offset = state.checkpoints.resume((vb, sid))?;
                             let opaque = self.send_single_stream_request(vb, offset, &filter)?;
-                            pending_requests.insert(opaque, (vb, sid));
+                            state.pending_requests.insert(opaque, (vb, sid));
                         } else {
                             ensure_success(&packet)?;
                         }
                     }
                     cmd::DCP_STREAM_REQUEST => {
-                        let (vb, stream_id) = pending_requests
+                        let (vb, stream_id) = state
+                            .pending_requests
                             .remove(&packet.opaque)
-                            .unwrap_or((packet.vbucket, packet.frames.stream_id));
+                            .ok_or_else(|| {
+                                DcpError::Protocol(format!(
+                                    "unexpected DCP_STREAM_REQUEST response opaque {}",
+                                    packet.opaque
+                                ))
+                            })?;
+                        let stale = state.stale_pending_requests.remove(&packet.opaque);
+                        if stale
+                            && matches!(
+                                packet.status,
+                                Status::UnknownCollection | Status::UnknownScope
+                            )
+                        {
+                            let offset = state.checkpoints.resume((vb, stream_id))?;
+                            let opaque = self.send_single_stream_request(vb, offset, &filter)?;
+                            state.pending_requests.insert(opaque, (vb, stream_id));
+                            continue;
+                        }
                         match packet.status {
                             Status::Success => {
                                 let failover_log = packet.parse_failover_log()?;
-                                let cp = checkpoints.entry(vb).or_insert_with(|| {
-                                    VBucketCheckpoint::new(StreamOffset::from_beginning())
-                                });
-                                cp.completed = false;
-                                cp.record_failover_log(&failover_log);
-                                if stale_pending_requests.remove(&packet.opaque) {
-                                    reopening_old_opaques.insert(packet.opaque);
+                                state
+                                    .checkpoints
+                                    .record_failover((vb, stream_id), &failover_log);
+                                if stale {
+                                    state.reopening_old_opaques.insert(packet.opaque);
                                     let close_opaque =
                                         self.send_close_stream_async(vb, stream_id)?;
-                                    pending_close_for_reopen.insert(close_opaque, (vb, stream_id));
+                                    state
+                                        .pending_close_for_reopen
+                                        .insert(close_opaque, (vb, stream_id));
                                     continue;
                                 }
-                                active_streams.insert((vb, stream_id), packet.opaque);
+                                state.active_streams.insert((vb, stream_id), packet.opaque);
                                 let opened = StreamOpenedEvent {
                                     vbucket: vb,
                                     stream_id,
@@ -1648,17 +1623,13 @@ impl Connection {
                                 };
                                 let stop = invoke_direct_listener(
                                     self,
+                                    config,
+                                    &mut state,
+                                    DeliveryInfo::default(),
                                     DcpEvent::StreamOpened(opened),
                                     &filter,
                                     cluster_config.as_ref(),
                                     manifest_tracker.as_ref(),
-                                    &mut pending_requests,
-                                    &mut active_streams,
-                                    &mut checkpoints,
-                                    &mut unacked_bytes,
-                                    flow_control_enabled,
-                                    &mut manifest_refresh_in_flight,
-                                    &mut config_refresh_in_flight,
                                     listener,
                                 )?;
                                 if stop {
@@ -1666,39 +1637,39 @@ impl Connection {
                                 }
                             }
                             Status::Rollback => {
-                                let rollback_seqno = if packet.value.len() >= 8 {
-                                    u64::from_be_bytes(
-                                        packet.value[0..8].try_into().unwrap_or([0; 8]),
-                                    )
-                                } else {
-                                    0
-                                };
+                                let rollback_seqno = u64::from_be_bytes(
+                                    packet.value.as_slice().try_into().map_err(|_| {
+                                        DcpError::Protocol(
+                                            "expected an 8-byte rollback sequence number"
+                                                .to_owned(),
+                                        )
+                                    })?,
+                                );
                                 if config.dcp.auto_rollback {
+                                    let rollback = DcpEvent::Rollback(RollbackEvent {
+                                        vbucket: vb,
+                                        stream_id,
+                                        rollback_seqno,
+                                    });
+                                    state.checkpoints.record(&rollback, false);
                                     let stop = invoke_direct_listener(
                                         self,
-                                        DcpEvent::Rollback(RollbackEvent {
-                                            vbucket: vb,
-                                            stream_id,
-                                            rollback_seqno,
-                                        }),
+                                        config,
+                                        &mut state,
+                                        DeliveryInfo::default(),
+                                        rollback,
                                         &filter,
                                         cluster_config.as_ref(),
                                         manifest_tracker.as_ref(),
-                                        &mut pending_requests,
-                                        &mut active_streams,
-                                        &mut checkpoints,
-                                        &mut unacked_bytes,
-                                        flow_control_enabled,
-                                        &mut manifest_refresh_in_flight,
-                                        &mut config_refresh_in_flight,
                                         listener,
                                     )?;
                                     if stop {
                                         return Ok(NodeStreamOutcome::Stopped);
                                     }
                                     let fl_opaque = self.send_get_failover_log_async(vb)?;
-                                    pending_rollback_failovers
-                                        .insert(fl_opaque, (vb, stream_id, rollback_seqno));
+                                    state
+                                        .pending_rollback_failovers
+                                        .insert(fl_opaque, (vb, stream_id));
                                 } else {
                                     return Err(DcpError::Rollback {
                                         vbucket: vb,
@@ -1709,85 +1680,31 @@ impl Connection {
                             }
                             Status::NotMyVBucket if config.dcp.auto_handle_topology_changes => {
                                 let mut pkt = packet;
-                                let _ = pkt.decompress_value();
-                                let cp = checkpoints.get(&vb).copied().unwrap_or_else(|| {
-                                    VBucketCheckpoint::new(StreamOffset::from_beginning())
-                                });
-                                if let Ok(cfg_new) = ClusterConfig::from_json_slice(&pkt.value)
-                                    && cfg_new.num_vbuckets() > 0
+                                pkt.decompress_value()?;
+                                state.waiting_topology_reopen.insert((vb, stream_id));
+                                last_topology_poll = Instant::now();
+                                if let Ok(cfg) = ClusterConfig::from_json_slice(&pkt.value)
+                                    && cfg.num_vbuckets() > 0
                                 {
-                                    let rev_epoch = cfg_new.rev_epoch;
-                                    let rev = cfg_new.rev;
-                                    let bucket = cfg_new.name.clone();
-                                    let is_newer = cluster_config
-                                        .as_ref()
-                                        .is_none_or(|cur| cfg_new.is_newer_than(cur));
-                                    if is_newer {
-                                        cluster_config = Some(cfg_new.clone());
-                                    }
-                                    let _ = on_topology(TopologySignal::ClusterConfigUpdated(
-                                        cfg_new.clone(),
-                                    ))?;
-                                    let _ = on_topology(TopologySignal::VBucketNeedsReroute {
-                                        vbucket: vb,
-                                        checkpoint: cp,
-                                    })?;
-                                    let stop = invoke_direct_listener(
-                                        self,
-                                        DcpEvent::ClusterMapChanged(ClusterMapChangedEvent {
-                                            bucket,
-                                            rev_epoch,
-                                            rev,
-                                            config: Some(cfg_new.clone()),
-                                        }),
-                                        &filter,
-                                        cluster_config.as_ref(),
-                                        manifest_tracker.as_ref(),
-                                        &mut pending_requests,
-                                        &mut active_streams,
-                                        &mut checkpoints,
-                                        &mut unacked_bytes,
-                                        flow_control_enabled,
-                                        &mut manifest_refresh_in_flight,
-                                        &mut config_refresh_in_flight,
-                                        listener,
-                                    )?;
-                                    if stop {
-                                        return Ok(NodeStreamOutcome::Stopped);
-                                    }
-                                    if !is_worker_mode {
-                                        return Ok(NodeStreamOutcome::PromoteToCluster(Box::new(
-                                            ClusterPromotion {
-                                                cluster_config: cfg_new,
-                                                manifest_uid: known_manifest_uid,
-                                                manifest: manifest_tracker,
-                                                filter,
-                                                checkpoints,
-                                            },
-                                        )));
-                                    }
-                                } else {
-                                    let _ = on_topology(TopologySignal::VBucketNeedsReroute {
-                                        vbucket: vb,
-                                        checkpoint: cp,
-                                    })?;
-                                    if !config_refresh_in_flight {
-                                        self.send_get_cluster_config_async()?;
-                                        config_refresh_in_flight = true;
-                                    }
+                                    self.queue_cluster_config(cfg);
+                                } else if !state.config_refresh_in_flight {
+                                    self.send_get_cluster_config_async()?;
+                                    state.config_refresh_in_flight = true;
                                 }
                             }
                             Status::UnknownCollection | Status::UnknownScope
-                                if config.dcp.auto_handle_manifest_changes =>
+                                if config.dcp.auto_handle_manifest_changes
+                                    && self.features.contains(HelloFeature::Collections) =>
                             {
-                                failed_filter = Some(filter.clone());
-                                waiting_manifest_reopen.insert(vb);
-                                if !manifest_refresh_in_flight
+                                state
+                                    .waiting_manifest_reopen
+                                    .insert((vb, stream_id), Instant::now());
+                                if !state.manifest_refresh_in_flight
                                     && last_manifest_poll.elapsed()
                                         >= config.dcp.topology_retry_interval
                                 {
                                     self.send_get_collections_manifest_async()?;
-                                    manifest_refresh_in_flight = true;
+                                    state.manifest_refresh_in_flight = true;
                                     last_manifest_poll = Instant::now();
                                 }
                             }
@@ -1810,14 +1727,12 @@ impl Connection {
                         {
                             log::warn!("DCP_CLOSE_STREAM returned {}", packet.status);
                         }
-                        if let Some((vb, sid)) = pending_close_for_reopen.remove(&packet.opaque) {
-                            let mut offset = checkpoints.get(&vb).map_or_else(
-                                StreamOffset::from_beginning,
-                                VBucketCheckpoint::resume_offset,
-                            );
-                            offset.stream_id = sid;
+                        if let Some((vb, sid)) =
+                            state.pending_close_for_reopen.remove(&packet.opaque)
+                        {
+                            let offset = state.checkpoints.resume((vb, sid))?;
                             let opaque = self.send_single_stream_request(vb, offset, &filter)?;
-                            pending_requests.insert(opaque, (vb, sid));
+                            state.pending_requests.insert(opaque, (vb, sid));
                         }
                     }
                     cmd::DCP_BUFFER_ACK => {
@@ -1838,42 +1753,24 @@ impl Connection {
             // 4. Server-sent DCP data & lifecycle requests.
             let ack_bytes = flow_control_ack_bytes(packet.command, packet.wire_len);
             if flow_control_enabled && ack_bytes > 0 {
-                unacked_bytes = unacked_bytes.saturating_add(ack_bytes as u32);
+                state.unacked_bytes = state.unacked_bytes.saturating_add(ack_bytes as u32);
             }
             let pkt_opaque = packet.opaque;
 
             if let Some(event) = packet.into_dcp_event(decompress_snappy)? {
                 let was_reopen_close = matches!(event, DcpEvent::StreamEnd(_))
-                    && reopening_old_opaques.remove(&pkt_opaque);
-                // Update per-vBucket checkpoints and snapshot-ACK tracking.
-                let vb = event.vbucket();
-                if let Some(cp) = checkpoints.get_mut(&vb) {
-                    match &event {
-                        DcpEvent::SnapshotMarker(sm) => {
-                            cp.record_snapshot(sm.start_seqno, sm.end_seqno);
-                        }
-                        DcpEvent::StreamEnd(se)
-                            if matches!(
-                                se.reason,
-                                StreamEndReason::Ok | StreamEndReason::Closed
-                            ) && !was_reopen_close =>
-                        {
-                            cp.completed = true;
-                        }
-                        _ => {
-                            if let Some(seqno) = event.seqno() {
-                                cp.record_seqno(seqno);
-                            }
-                        }
-                    }
-                }
+                    && state.reopening_old_opaques.remove(&pkt_opaque);
+                state.checkpoints.record(&event, was_reopen_close);
 
                 // Trigger manifest refresh on SystemEvent / StreamEnd(FilterEmpty).
                 let mut need_manifest_refresh = false;
                 let mut topology_end_vb: Option<(u16, Option<u16>, StreamEndReason)> = None;
 
                 match &event {
-                    DcpEvent::SystemEvent(sy) if config.dcp.auto_handle_manifest_changes => {
+                    DcpEvent::SystemEvent(sy)
+                        if config.dcp.auto_handle_manifest_changes
+                            && self.features.contains(HelloFeature::Collections) =>
+                    {
                         let advanced = if let Some(mt) = &mut manifest_tracker {
                             mt.apply_system_event(sy)
                         } else if let Some(meta) = sy.metadata {
@@ -1889,13 +1786,20 @@ impl Connection {
                             )
                         };
                         if advanced {
+                            if let Some(meta) = sy.metadata {
+                                target_manifest_uid = target_manifest_uid.max(meta.manifest_uid);
+                            }
                             need_manifest_refresh = true;
                         }
                     }
-                    DcpEvent::StreamEnd(se) => match se.reason {
-                        StreamEndReason::FilterEmpty if config.dcp.auto_handle_manifest_changes => {
-                            failed_filter = Some(filter.clone());
-                            waiting_manifest_reopen.insert(se.vbucket);
+                    DcpEvent::StreamEnd(se) if !was_reopen_close => match se.reason {
+                        StreamEndReason::FilterEmpty
+                            if config.dcp.auto_handle_manifest_changes
+                                && self.features.contains(HelloFeature::Collections) =>
+                        {
+                            state
+                                .waiting_manifest_reopen
+                                .insert((se.vbucket, se.stream_id), Instant::now());
                             need_manifest_refresh = true;
                         }
                         StreamEndReason::StateChanged
@@ -1918,27 +1822,27 @@ impl Connection {
                     &event,
                     pkt_opaque,
                     auto_ack_snapshots,
-                    &mut active_streams,
-                    &mut pending_snapshot_acks,
+                    &mut state.active_streams,
+                    &mut state.pending_snapshot_acks,
                 );
 
                 let stop = invoke_direct_listener(
                     self,
+                    config,
+                    &mut state,
+                    DeliveryInfo {
+                        marker: matches!(event, DcpEvent::SnapshotMarker(_)).then_some(pkt_opaque),
+                        auto_ack: snap_ack_opaque,
+                        reopening: was_reopen_close,
+                    },
                     event,
                     &filter,
                     cluster_config.as_ref(),
                     manifest_tracker.as_ref(),
-                    &mut pending_requests,
-                    &mut active_streams,
-                    &mut checkpoints,
-                    &mut unacked_bytes,
-                    flow_control_enabled,
-                    &mut manifest_refresh_in_flight,
-                    &mut config_refresh_in_flight,
                     listener,
                 )?;
 
-                if let Some(marker_opaque) = snap_ack_opaque {
+                if !is_worker_mode && let Some(marker_opaque) = snap_ack_opaque {
                     let resp =
                         Packet::response(cmd::DCP_SNAPSHOT_MARKER, marker_opaque, Status::Success);
                     self.send_packet(&resp)?;
@@ -1950,85 +1854,82 @@ impl Connection {
                 }
 
                 if need_manifest_refresh
-                    && !manifest_refresh_in_flight
+                    && !state.manifest_refresh_in_flight
                     && self.features.contains(HelloFeature::Collections)
                 {
                     self.send_get_collections_manifest_async()?;
-                    manifest_refresh_in_flight = true;
+                    state.manifest_refresh_in_flight = true;
                     last_manifest_poll = Instant::now();
                 }
 
-                if let Some((ended_vb, _ended_sid, reason)) = topology_end_vb {
-                    let cp = checkpoints
-                        .get(&ended_vb)
-                        .copied()
-                        .unwrap_or_else(|| VBucketCheckpoint::new(StreamOffset::from_beginning()));
-                    if is_worker_mode {
-                        let _ = on_topology(TopologySignal::VBucketNeedsReroute {
-                            vbucket: ended_vb,
-                            checkpoint: cp,
-                        })?;
-                    } else if matches!(
+                if let Some((ended_vb, ended_sid, reason)) = topology_end_vb {
+                    if matches!(
                         reason,
                         StreamEndReason::StateChanged | StreamEndReason::Disconnected
                     ) {
-                        // Refresh cluster config to see whether the vBucket moved to another node.
-                        if !config_refresh_in_flight {
+                        state.waiting_topology_reopen.insert((ended_vb, ended_sid));
+                        last_topology_poll = Instant::now();
+                        if !state.config_refresh_in_flight {
                             self.send_get_cluster_config_async()?;
-                            config_refresh_in_flight = true;
+                            state.config_refresh_in_flight = true;
                         }
                     } else {
                         // Transient local end (TooSlow / BackfillFail / auto-rollback): reopen locally.
-                        let offset = cp.resume_offset();
+                        let offset = state.checkpoints.resume((ended_vb, ended_sid))?;
                         let opaque = self.send_single_stream_request(ended_vb, offset, &filter)?;
-                        pending_requests.insert(opaque, (ended_vb, offset.stream_id));
+                        state
+                            .pending_requests
+                            .insert(opaque, (ended_vb, offset.stream_id));
                     }
                 }
             }
 
-            if flow_control_enabled && unacked_bytes >= ack_threshold {
-                self.send_buffer_ack(unacked_bytes)?;
-                unacked_bytes = 0;
+            if flow_control_enabled && state.unacked_bytes >= ack_threshold {
+                self.send_buffer_ack(state.unacked_bytes)?;
+                state.unacked_bytes = 0;
             }
         }
 
         Ok(NodeStreamOutcome::Stopped)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_node_command(
         &mut self,
         cmd_msg: NodeCommand,
+        known_manifest_uid: &mut u64,
         filter: &mut ResolvedStreamFilter,
-        pending_requests: &mut HashMap<u32, (u16, Option<u16>)>,
-        active_streams: &mut HashMap<(u16, Option<u16>), u32>,
-        checkpoints: &mut HashMap<u16, VBucketCheckpoint>,
-        pending_close_for_reopen: &mut HashMap<u32, (u16, Option<u16>)>,
-        reopening_old_opaques: &mut HashSet<u32>,
-        stale_pending_requests: &mut HashSet<u32>,
-        waiting_manifest_reopen: &mut HashSet<u16>,
-        unacked_bytes: &mut u32,
-        flow_control_enabled: bool,
-        manifest_refresh_in_flight: &mut bool,
-        config_refresh_in_flight: &mut bool,
+        state: &mut StreamState,
+        config: &Config,
     ) -> Result<()> {
         match cmd_msg {
             NodeCommand::OpenStream { vbucket, offset } => {
                 let opaque = self.send_single_stream_request(vbucket, offset, filter)?;
-                pending_requests.insert(opaque, (vbucket, offset.stream_id));
-                checkpoints.insert(vbucket, VBucketCheckpoint::new(offset));
-                waiting_manifest_reopen.remove(&vbucket);
+                state
+                    .pending_requests
+                    .insert(opaque, (vbucket, offset.stream_id));
+                state.checkpoints.insert(vbucket, offset);
+                state
+                    .waiting_manifest_reopen
+                    .remove(&(vbucket, offset.stream_id));
+                state
+                    .waiting_topology_reopen
+                    .remove(&(vbucket, offset.stream_id));
             }
             NodeCommand::CloseStream { vbucket, stream_id } => {
                 let _ = self.send_close_stream_async(vbucket, stream_id)?;
-                active_streams.remove(&(vbucket, stream_id));
-                waiting_manifest_reopen.remove(&vbucket);
+                state.active_streams.remove(&(vbucket, stream_id));
+                state.pending_snapshot_acks.remove(&(vbucket, stream_id));
+                state.waiting_manifest_reopen.remove(&(vbucket, stream_id));
+                state.waiting_topology_reopen.remove(&(vbucket, stream_id));
+                state
+                    .pending_close_for_reopen
+                    .retain(|_, key| *key != (vbucket, stream_id));
             }
             NodeCommand::SeqnoAck {
                 vbucket,
                 prepared_seqno,
             } => {
-                if let Some(&opaque) = active_streams.get(&(vbucket, None)) {
+                if let Some(&opaque) = state.active_streams.get(&(vbucket, None)) {
                     self.send_seqno_acknowledged(vbucket, opaque, prepared_seqno)?;
                 }
             }
@@ -2038,44 +1939,56 @@ impl Connection {
                 self.transport.flush()?;
             }
             NodeCommand::FlushBufferAck => {
-                if flow_control_enabled && *unacked_bytes > 0 {
-                    let bytes = *unacked_bytes;
+                if config.dcp.connection_buffer_size > 0 && state.unacked_bytes > 0 {
+                    let bytes = state.unacked_bytes;
                     self.send_buffer_ack(bytes)?;
-                    *unacked_bytes = 0;
+                    state.unacked_bytes = 0;
                 }
             }
             NodeCommand::RequestClusterConfig => {
-                if !*config_refresh_in_flight {
+                if !state.config_refresh_in_flight {
                     self.send_get_cluster_config_async()?;
-                    *config_refresh_in_flight = true;
+                    state.config_refresh_in_flight = true;
                 }
             }
             NodeCommand::RequestCollectionsManifest => {
-                if !*manifest_refresh_in_flight {
+                if !state.manifest_refresh_in_flight {
                     self.send_get_collections_manifest_async()?;
-                    *manifest_refresh_in_flight = true;
+                    state.manifest_refresh_in_flight = true;
                 }
             }
-            NodeCommand::UpdateFilter(new_filter) => {
-                if *filter != new_filter {
+            NodeCommand::UpdateFilter(new_filter, uid) => {
+                if uid < *known_manifest_uid {
+                    return Ok(());
+                }
+                *known_manifest_uid = uid;
+                let changed = *filter != new_filter;
+                if changed {
                     *filter = new_filter;
-                    stale_pending_requests.extend(pending_requests.keys().copied());
-                    let active_entries: Vec<((u16, Option<u16>), u32)> =
-                        active_streams.drain().collect();
+                    state
+                        .stale_pending_requests
+                        .extend(state.pending_requests.keys().copied());
+                    let active_entries: Vec<(StreamKey, u32)> =
+                        state.active_streams.drain().collect();
                     for ((vb, sid), old_opaque) in active_entries {
-                        reopening_old_opaques.insert(old_opaque);
+                        state.pending_snapshot_acks.remove(&(vb, sid));
+                        state.reopening_old_opaques.insert(old_opaque);
                         let close_opaque = self.send_close_stream_async(vb, sid)?;
-                        pending_close_for_reopen.insert(close_opaque, (vb, sid));
+                        state
+                            .pending_close_for_reopen
+                            .insert(close_opaque, (vb, sid));
                     }
-                    let waiting: Vec<u16> = waiting_manifest_reopen.drain().collect();
-                    for vb in waiting {
-                        let offset = checkpoints.get(&vb).map_or_else(
-                            StreamOffset::from_beginning,
-                            VBucketCheckpoint::resume_offset,
-                        );
-                        let opaque = self.send_single_stream_request(vb, offset, filter)?;
-                        pending_requests.insert(opaque, (vb, offset.stream_id));
+                }
+                // A producer may lag behind a manifest fetched on another node.
+                // Retry unchanged IDs with backoff, and changed IDs immediately.
+                for (key, since) in std::mem::take(&mut state.waiting_manifest_reopen) {
+                    if !changed && since.elapsed() < config.dcp.topology_retry_interval {
+                        state.waiting_manifest_reopen.insert(key, since);
+                        continue;
                     }
+                    let offset = state.checkpoints.resume(key)?;
+                    let opaque = self.send_single_stream_request(key.0, offset, filter)?;
+                    state.pending_requests.insert(opaque, key);
                 }
             }
         }
@@ -2086,14 +1999,11 @@ impl Connection {
         &self,
         cfg: &ClusterConfig,
         config: &Config,
-        checkpoints: &HashMap<u16, VBucketCheckpoint>,
+        checkpoints: &StreamCheckpoints,
     ) -> bool {
-        let use_tls = is_tls_enabled(config);
+        let use_tls = config.tls_enabled();
         let current_host = self.connected_host();
-        for (&vb, cp) in checkpoints {
-            if cp.completed {
-                continue;
-            }
+        for vb in checkpoints.active_vbuckets() {
             match cfg.active_node_for_vbucket(vb, use_tls, current_host) {
                 Some(owner) if owner != current_host => return true,
                 None => return true,
@@ -2144,22 +2054,19 @@ impl Connection {
     fn send_stream_requests_from_checkpoints(
         &mut self,
         vbuckets: &[u16],
-        checkpoints: &HashMap<u16, VBucketCheckpoint>,
+        checkpoints: &StreamCheckpoints,
         filter: &ResolvedStreamFilter,
-    ) -> Result<HashMap<u32, (u16, Option<u16>)>> {
+    ) -> Result<HashMap<u32, StreamKey>> {
         let mut pending = HashMap::with_capacity(vbuckets.len());
         let mut batch_buf = Vec::with_capacity(vbuckets.len() * 128);
 
         for &vb in vbuckets {
-            let offset = checkpoints.get(&vb).map_or_else(
-                StreamOffset::from_beginning,
-                VBucketCheckpoint::resume_offset,
-            );
-
-            let (opaque, pkt) = self.build_stream_request_packet(vb, offset, filter)?;
-            pkt.encode_into(&mut self.write_scratch, self.features)?;
-            batch_buf.extend_from_slice(&self.write_scratch);
-            pending.insert(opaque, (vb, offset.stream_id));
+            for offset in checkpoints.active_offsets(vb) {
+                let (opaque, pkt) = self.build_stream_request_packet(vb, offset, filter)?;
+                pkt.encode_into(&mut self.write_scratch, self.features)?;
+                batch_buf.extend_from_slice(&self.write_scratch);
+                pending.insert(opaque, (vb, offset.stream_id));
+            }
         }
         if !batch_buf.is_empty() {
             self.transport.write_all(&batch_buf)?;
@@ -2179,52 +2086,38 @@ impl Connection {
 #[allow(clippy::too_many_arguments)]
 fn invoke_direct_listener<F>(
     conn: &mut Connection,
+    config: &Config,
+    state: &mut StreamState,
+    delivery: DeliveryInfo,
     event: DcpEvent,
     filter: &ResolvedStreamFilter,
     cluster_config: Option<&ClusterConfig>,
     manifest: Option<&ManifestTracker>,
-    pending_requests: &mut HashMap<u32, (u16, Option<u16>)>,
-    active_streams: &mut HashMap<(u16, Option<u16>), u32>,
-    checkpoints: &mut HashMap<u16, VBucketCheckpoint>,
-    unacked_bytes: &mut u32,
-    flow_control_enabled: bool,
-    manifest_refresh_in_flight: &mut bool,
-    config_refresh_in_flight: &mut bool,
     listener: &mut F,
 ) -> Result<bool>
 where
     F: FnMut(DcpEvent, &mut StreamContext<'_>) -> Result<()>,
 {
     let mut ctx = StreamContext {
+        delivery,
+        enable_stream_id: config.dcp.enable_stream_id,
         backend: StreamContextBackend::Direct {
             conn,
             filter,
             cluster_config,
             manifest,
-            pending_requests,
-            active_streams,
-            checkpoints,
-            unacked_bytes,
-            flow_control_enabled,
-            manifest_refresh_in_flight,
-            config_refresh_in_flight,
+            pending_requests: &mut state.pending_requests,
+            active_streams: &mut state.active_streams,
+            checkpoints: &mut state.checkpoints,
+            unacked_bytes: &mut state.unacked_bytes,
+            flow_control_enabled: config.dcp.connection_buffer_size > 0,
+            manifest_refresh_in_flight: &mut state.manifest_refresh_in_flight,
+            config_refresh_in_flight: &mut state.config_refresh_in_flight,
         },
         stop_requested: false,
     };
     listener(event, &mut ctx)?;
     Ok(ctx.stop_requested)
-}
-
-pub(crate) fn is_tls_enabled(config: &Config) -> bool {
-    #[cfg(feature = "tls")]
-    {
-        config.tls.as_ref().is_some_and(|t| t.enabled)
-    }
-    #[cfg(not(feature = "tls"))]
-    {
-        let _ = config;
-        false
-    }
 }
 
 /// Builds the JSON value payload for `DCP_STREAM_REQUEST` (`stream-request-value.md`).
@@ -2287,15 +2180,13 @@ fn track_stream_state(
     event: &DcpEvent,
     pkt_opaque: u32,
     auto_ack_snapshots: bool,
-    active_streams: &mut HashMap<(u16, Option<u16>), u32>,
-    pending_snapshot_acks: &mut HashMap<(u16, Option<u16>), (u32, u64)>,
+    active_streams: &mut HashMap<StreamKey, u32>,
+    pending_snapshot_acks: &mut HashMap<StreamKey, (u32, u64)>,
 ) -> Option<u32> {
     let key = (event.vbucket(), event.stream_id());
     match event {
         DcpEvent::SnapshotMarker(sm) if auto_ack_snapshots && sm.flags.requires_ack() => {
-            if sm.start_seqno == sm.end_seqno {
-                return Some(pkt_opaque);
-            }
+            // Snapshot bounds are inclusive. Equal bounds still describe one item.
             pending_snapshot_acks.insert(key, (pkt_opaque, sm.end_seqno));
             None
         }

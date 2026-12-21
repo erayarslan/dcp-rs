@@ -86,7 +86,11 @@ fn main() -> dcp_rs::Result<()> {
 }
 ```
 
-For mid-stream control (dynamic `open_stream`, `close_stream`, `seqno_ack`, `ack_snapshot`, `flush_buffer_ack`, or graceful `stop`), use `dcp.run_with_control(|event, ctx| { ... })`.
+For mid-stream control (dynamic `open_stream`, `close_stream`, `seqno_ack`, `ack_snapshot`, `flush_buffer_ack`, or graceful `stop`), use `dcp.run_with_control(|event, ctx| { ... })`. Calling `stop_and_wait()` inside the listener signals shutdown and returns immediately. The client can run again once the previous run exits.
+
+With `auto_ack_snapshots(false)`, save `ctx.snapshot_opaque()` when a snapshot marker requests an acknowledgement. Call `ctx.ack_snapshot(opaque)` after processing the last item for that stream, including when the start and end sequence numbers are equal. In a cluster, the acknowledgement goes to the node that sent the current event.
+
+With `enable_stream_id(true)`, provide a nonzero stream ID for every selected vBucket. Recovery tracks each vBucket and stream ID independently. An interrupted out-of-order snapshot resumes from the last position before the snapshot, so listeners may receive some events again.
 
 See [dcp/examples/dcp.rs](dcp/examples/dcp.rs) for a complete runnable example.
 
@@ -96,6 +100,7 @@ Use `Config::builder(hosts, username, password, bucket)` to configure options:
 
 | Option | Default | Description |
 |:---|:---|:---|
+| `.connect_timeout(...)` | `10s` | Per-attempt TCP connection timeout, socket write timeout and read timeout during the handshake and metadata queries. Streaming reads use the DCP idle timeout. Hosts without a port use `11210` for TCP or `11207` for TLS. |
 | `.scope(...)` / `.collections([...])` | `"_default"` / `["_default"]` | Filter by scope/collection names or `*` / `?` wildcard patterns (exact names resolve via `COLLECTIONS_GET_ID`; exact scope + `["*"]` optimizes to a native scope filter; `"*"` + `["*"]` streams all; partial wildcards resolve live via `COLLECTIONS_GET_MANIFEST` and auto-reopen on manifest changes). |
 | `.filter_by_scope(...)` / `.all_collections()` | — | Stream all collections in scopes matching a name or `*` / `?` wildcard pattern, or stream every scope and collection in the bucket. |
 | `.group_name(...)` / `.role(...)` | `"dcp-rs"` / `Producer` | DCP connection name (max 200 bytes) and role (`Producer` or `Consumer`). |

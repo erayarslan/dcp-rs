@@ -13,13 +13,40 @@ use crate::protocol::opcodes::{
 };
 use crate::protocol::uleb128::{decode_uleb128_u32, encode_uleb128_u32};
 use std::fmt;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 
 /// Fixed Memcached / Couchbase binary packet header size in bytes.
 pub const HEADER_LEN: usize = 24;
 
 /// Maximum accepted single packet body size (64 MiB safety cap; Couchbase max doc is 20 MiB).
 const MAX_BODY_LEN: usize = 64 * 1024 * 1024;
+
+/// Retains the current frame across socket polling timeouts. Body bytes live
+/// in the caller's reusable scratch buffer.
+#[derive(Default)]
+pub(crate) struct PacketReadState {
+    header: [u8; HEADER_LEN],
+    pub(crate) bytes_read: usize,
+}
+
+fn read_section(
+    reader: &mut impl Read,
+    mut remaining: &mut [u8],
+    progress: &mut usize,
+) -> Result<()> {
+    while !remaining.is_empty() {
+        match reader.read(remaining) {
+            Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
+            Ok(n) => {
+                *progress += n;
+                remaining = &mut remaining[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
 
 /// Fixed per-item metadata header length in `DCP_CACHE_TRANSFER` (`0x66`).
 const CACHE_TRANSFER_PAYLOAD_LEN: usize = 40;
@@ -105,7 +132,7 @@ impl FramingExtras {
 }
 
 /// Low-level Memcached / Couchbase binary protocol packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Packet {
     pub magic: Magic,
     pub command: u8,
@@ -121,6 +148,27 @@ pub struct Packet {
     pub frames: FramingExtras,
     /// Total wire size (`HEADER_LEN + body_len`) populated when decoded from a stream.
     pub wire_len: usize,
+}
+
+impl fmt::Debug for Packet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The value may contain a SASL exchange or a full document.
+        f.debug_struct("Packet")
+            .field("magic", &self.magic)
+            .field("command", &self.command)
+            .field("datatype", &self.datatype)
+            .field("status", &self.status)
+            .field("vbucket", &self.vbucket)
+            .field("opaque", &self.opaque)
+            .field("cas", &self.cas)
+            .field("collection_id", &self.collection_id)
+            .field("key", &self.key)
+            .field("extras", &self.extras)
+            .field("value_len", &self.value.len())
+            .field("frames", &self.frames)
+            .field("wire_len", &self.wire_len)
+            .finish()
+    }
 }
 
 impl Default for Packet {
@@ -187,8 +235,23 @@ impl Packet {
         features: NegotiatedFeatures,
         scratch: &mut Vec<u8>,
     ) -> Result<Self> {
-        let mut header = [0u8; HEADER_LEN];
-        reader.read_exact(&mut header)?;
+        Self::read_incremental(reader, features, scratch, &mut PacketReadState::default())
+    }
+
+    pub(crate) fn read_incremental(
+        reader: &mut impl Read,
+        features: NegotiatedFeatures,
+        scratch: &mut Vec<u8>,
+        state: &mut PacketReadState,
+    ) -> Result<Self> {
+        if state.bytes_read < HEADER_LEN {
+            read_section(
+                reader,
+                &mut state.header[state.bytes_read..],
+                &mut state.bytes_read,
+            )?;
+        }
+        let header = &state.header;
 
         let magic = Magic::try_from(header[0])
             .map_err(|raw| DcpError::Protocol(format!("unknown packet magic byte 0x{raw:02x}")))?;
@@ -226,9 +289,12 @@ impl Packet {
         }
 
         scratch.resize(body_len, 0);
-        if body_len > 0 {
-            reader.read_exact(scratch)?;
-        }
+        read_section(
+            reader,
+            &mut scratch[state.bytes_read - HEADER_LEN..],
+            &mut state.bytes_read,
+        )?;
+        state.bytes_read = 0;
 
         let (normalized_magic, vbucket, status) = match magic {
             Magic::ClientRequest | Magic::AltClientRequest => {
@@ -254,7 +320,11 @@ impl Packet {
         let raw_key = &scratch[ext_end..key_end];
         let value = scratch[key_end..body_len].to_vec();
 
-        let (collection_id, key) = if features.contains(HelloFeature::Collections) {
+        // Duplex opcodes have a separate namespace (e.g. 0x01 is a cluster
+        // notification with a raw bucket name, not a SET document key).
+        let (collection_id, key) = if features.contains(HelloFeature::Collections)
+            && !matches!(magic, Magic::ServerRequest | Magic::ClientResponse)
+        {
             if command == cmd::OBSERVE {
                 return Err(DcpError::Protocol(
                     "observe command is not supported when collections are enabled".to_owned(),
@@ -298,7 +368,7 @@ impl Packet {
         let key_len = encoded_key.len();
         let val_len = self.value.len();
 
-        let pkt_magic = if frames_len > 0 {
+        let pkt_magic = if frames_len > 0 || self.magic.has_framing_extras() {
             if frames_len > usize::from(u8::MAX) {
                 return Err(DcpError::Protocol(format!(
                     "framing extras length {frames_len} exceeds 255 bytes"
@@ -401,10 +471,13 @@ impl Packet {
     }
 
     fn encode_collection_fields(&self, features: NegotiatedFeatures) -> Result<(Vec<u8>, Vec<u8>)> {
-        if !features.contains(HelloFeature::Collections) {
+        if !features.contains(HelloFeature::Collections)
+            || matches!(self.magic, Magic::ServerRequest | Magic::ClientResponse)
+        {
             if self.collection_id > 0 {
                 return Err(DcpError::Protocol(
-                    "cannot encode non-zero collection_id without Collections feature".to_owned(),
+                    "cannot encode collection_id on this packet without collection support"
+                        .to_owned(),
                 ));
             }
             return Ok((self.key.clone(), self.extras.clone()));
@@ -421,7 +494,7 @@ impl Packet {
             encode_uleb128_u32(&mut key, self.collection_id);
             key.extend_from_slice(&self.key);
             Ok((key, self.extras.clone()))
-        } else if self.command == cmd::GET_RANDOM {
+        } else if self.command == cmd::GET_RANDOM && self.magic.is_request() {
             let mut extras = Vec::with_capacity(4 + self.extras.len());
             extras.extend_from_slice(&self.collection_id.to_be_bytes());
             extras.extend_from_slice(&self.extras);
@@ -1352,6 +1425,60 @@ mod tests {
         f.insert(HelloFeature::Snappy);
         f.insert(HelloFeature::DcpSkipDeletesInInitialBackfill);
         f
+    }
+
+    #[test]
+    fn incremental_read_resumes_after_header_and_body_timeouts() {
+        struct Timeout;
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::TimedOut.into())
+            }
+        }
+        let features = all_features();
+        let mut pkt = Packet::request(cmd::DCP_MUTATION, 42);
+        pkt.collection_id = 256;
+        pkt.key = b"document".to_vec();
+        pkt.value = b"some data".to_vec();
+        let bytes = pkt.to_bytes(features).unwrap();
+        let mut state = PacketReadState::default();
+        let mut scratch = Vec::new();
+        for chunk in [&bytes[..8], &bytes[8..HEADER_LEN + 2]] {
+            let mut reader = chunk.chain(Timeout);
+            let err = Packet::read_incremental(&mut reader, features, &mut scratch, &mut state)
+                .unwrap_err();
+            assert!(matches!(err, DcpError::Io(e) if e.kind() == ErrorKind::TimedOut));
+        }
+        let mut rest = bytes[HEADER_LEN + 2..].chain(bytes.as_slice());
+        pkt.wire_len = bytes.len();
+        for _ in 0..2 {
+            assert_eq!(
+                Packet::read_incremental(&mut rest, features, &mut scratch, &mut state).unwrap(),
+                pkt
+            );
+        }
+    }
+
+    #[test]
+    fn duplex_bucket_name_is_never_collection_prefixed() {
+        let push = Packet {
+            magic: Magic::ServerRequest,
+            command: server_cmd::CLUSTERMAP_CHANGE_NOTIFICATION,
+            key: b"shop".to_vec(),
+            extras: 1u32.to_be_bytes().to_vec(),
+            ..Packet::default()
+        };
+        let wire = push.to_bytes(NegotiatedFeatures::empty()).unwrap();
+        assert_eq!(push.to_bytes(all_features()).unwrap(), wire);
+        let decoded =
+            Packet::read_from(&mut wire.as_slice(), all_features(), &mut Vec::new()).unwrap();
+        assert_eq!(
+            decoded
+                .into_clustermap_change_notification()
+                .unwrap()
+                .bucket,
+            "shop"
+        );
     }
 
     #[test]
